@@ -785,6 +785,30 @@ export default function App() {
     await storageSet(K_ORDERS, next);
   }, []);
 
+  // Tabela de preços: sincroniza sozinha uma vez por dia, logo depois de carregar os dados.
+  // Aplica sobre o estado mais recente (refs) para não desfazer edições feitas durante a leitura.
+  const productsRef = React.useRef(products);
+  productsRef.current = products;
+  const settingsRef = React.useRef(settings);
+  settingsRef.current = settings;
+  const autoSyncDone = React.useRef(false);
+  useEffect(() => {
+    if (!authed) { autoSyncDone.current = false; return; }
+    if (!loaded || autoSyncDone.current || IS_CLAUDE_ARTIFACT) return;
+    autoSyncDone.current = true;
+    if (!Object.keys(productsRef.current).length || !produtosSyncVencido(settingsRef.current)) return;
+    (async () => {
+      try {
+        const j = await fetchProdutosSync();
+        const { next, info } = applyProdutosSync(productsRef.current, j);
+        await persistProducts(next);
+        await persistSettings({ ...settingsRef.current, produtosSync: { ...info, auto: true } });
+      } catch (e) {
+        console.warn("Sincronização automática da tabela de preços falhou", e);
+      }
+    })();
+  }, [authed, loaded, persistProducts, persistSettings]);
+
   // Marca inativa (etiqueta do fornecedor) tira os SKUs dela das telas de análise, sem
   // alterar o cadastro. Essas telas recebem viewProducts; ao gravar, os SKUs escondidos
   // voltam para o objeto (senão seriam apagados, já que as telas gravam o objeto inteiro).
@@ -1030,6 +1054,35 @@ function TopNav({ mainTab, subTab, goTo, monitoredCount, userEmail, onLogout }) 
   );
 }
 
+// Lê a tabela de produtos (/api/produtos) e devolve os produtos com os custos aplicados.
+// Usada pelo botão da Tabela de preços e pela sincronização automática diária.
+async function fetchProdutosSync() {
+  const r = await apiFetch("/api/produtos", { cache: "no-store" });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(j.error || `Erro ${r.status}`);
+  return j;
+}
+function applyProdutosSync(products, j) {
+  const next = { ...products };
+  let updated = 0, reserva = 0;
+  for (const codigo of Object.keys(next)) {
+    const row = j.rows[codigo];
+    if (!row) continue;
+    const { fabricante, ...custos } = row;
+    next[codigo] = { ...next[codigo], ...custos };
+    updated++;
+    if (row.custoFonte === "weley") reserva++;
+  }
+  const notFound = Object.keys(j.rows).filter((sku) => !products[sku]).length;
+  return { next, info: { ts: Date.now(), updated, notFound, reserva, totalTabela: j.total } };
+}
+// Sincroniza no máximo uma vez por dia (data local)
+function produtosSyncVencido(settings, now = new Date()) {
+  const ts = settings?.produtosSync?.ts;
+  if (!ts) return true;
+  return new Date(ts).toDateString() !== now.toDateString();
+}
+
 function PriceTableTab({ products, persistProducts, settings, persistSettings }) {
   const [status, setStatus] = useState(null);
   const [loading, setLoading] = useState(false);
@@ -1044,23 +1097,11 @@ function PriceTableTab({ products, persistProducts, settings, persistSettings })
     setStatus(null);
     setError(null);
     try {
-      const r = await apiFetch("/api/produtos", { cache: "no-store" });
-      const j = await r.json().catch(() => ({}));
-      if (!r.ok) throw new Error(j.error || `Erro ${r.status}`);
-      const next = { ...products };
-      let updated = 0;
-      for (const codigo of Object.keys(next)) {
-        const row = j.rows[codigo];
-        if (!row) continue;
-        const { fabricante, ...custos } = row;
-        next[codigo] = { ...next[codigo], ...custos };
-        updated++;
-      }
-      const notFound = Object.keys(j.rows).filter((sku) => !products[sku]).length;
+      const j = await fetchProdutosSync();
+      const { next, info } = applyProdutosSync(products, j);
       await persistProducts(next);
-      const info = { ts: Date.now(), updated, notFound, totalTabela: j.total };
       if (persistSettings) await persistSettings({ ...settings, produtosSync: info });
-      setStatus({ ...info, source: "sheets", missingColumns: j.missingColumns || [] });
+      setStatus({ ...info, source: "sheets", missingColumns: j.missingColumns || [], reservaErro: j.reservaErro || null });
     } catch (err) {
       setError("Não foi possível sincronizar com a planilha: " + (err.message || err));
     } finally {
@@ -1126,6 +1167,7 @@ function PriceTableTab({ products, persistProducts, settings, persistSettings })
   }
 
   const updatedCount = Object.values(products).filter((p) => p.precoCusto).length;
+  const weleyCount = Object.values(products).filter((p) => p.precoCusto && p.custoFonte === "weley" && !p.inactive).length;
   const liquidoCount = Object.values(products).filter((p) => p.custoLiquido).length;
   const missingCount = Object.values(products).filter((p) => !p.precoCusto && !p.inactive).length;
 
@@ -1159,7 +1201,9 @@ function PriceTableTab({ products, persistProducts, settings, persistSettings })
         <p className="vivo-settings-hint" style={{ margin: "0 0 14px" }}>
           Sincroniza direto do Google Sheets: planilha <strong>NOVA TABELA PRODUTOS 2.0</strong>, aba “Tabela Regime Normal - Natueu”
           (colunas REF, Cód Fabricante, Custo Total + IPI e Total Custo ATON). Os valores existentes serão sobrescritos.
-          {lastSync && <><br/>Última sincronização: {fmtDate(lastSync.ts)} · {lastSync.updated} produtos atualizados.</>}
+          SKU sem custo nessa aba usa o custo da aba “Tabela Simples Nacional - Weley” (coluna F, Custo -Desc).
+          A sincronização também roda sozinha uma vez por dia, ao abrir o Vívora.
+          {lastSync && <><br/>Última sincronização: {fmtDate(lastSync.ts)}{lastSync.auto ? " (automática)" : ""} · {lastSync.updated} produtos atualizados{weleyCount > 0 ? ` · ${weleyCount} com custo da Weley` : ""}.</>}
         </p>
         <button className={"vivo-btn vivo-btn-primary" + (syncing ? " vivo-btn-loading" : "")} onClick={syncFromSheets} disabled={syncing || loading}>
           {syncing ? "Sincronizando…" : "Sincronizar com a planilha"}
@@ -1186,6 +1230,18 @@ function PriceTableTab({ products, persistProducts, settings, persistSettings })
             <Package size={16} />
             {status.notFound} SKUs da tabela não encontrados nos produtos importados
           </div>
+          {status.source === "sheets" && status.reserva > 0 && (
+            <div className="vivo-price-result-item" style={{ color: "var(--ink-soft)" }}>
+              <Package size={16} />
+              {status.reserva} produtos sem custo na aba da Natueu receberam o custo da Weley (coluna F)
+            </div>
+          )}
+          {status.source === "sheets" && status.reservaErro && (
+            <div className="vivo-price-result-item" style={{ color: "var(--amber)" }}>
+              <AlertTriangle size={16} />
+              Não foi possível ler a aba da Weley: {status.reservaErro}
+            </div>
+          )}
           {status.source === "sheets" && status.missingColumns.length > 0 && (
             <div className="vivo-price-result-item" style={{ color: "var(--amber)" }}>
               <AlertTriangle size={16} />
@@ -2271,6 +2327,9 @@ function GeneratedOrderTab({ generatedOrder, products, settings, persistProducts
 
   const totalPedido = items.reduce((acc, i) => acc + i.valorCompra, 0);
   const totalItensNecessidade = items.filter((i) => i.needed > 0).length;
+  const semCusto = items.filter((i) => !custoNota(i));
+  const semCustoNoPedido = semCusto.filter((i) => i.needed > 0).length;
+  const comCustoWeley = items.filter((i) => custoNota(i) && i.custoFonte === "weley").length;
 
   function setDaysForSku(codigo, value) { setSkuDays((prev) => ({ ...prev, [codigo]: Math.max(1, Number(value) || 1) })); }
 
@@ -2318,6 +2377,21 @@ function GeneratedOrderTab({ generatedOrder, products, settings, persistProducts
         <button className="vivo-btn vivo-btn-primary" onClick={() => setShowOrderSheet(true)} disabled={orderItems.length === 0} style={{ marginLeft: "auto" }}
           title={orderItems.length === 0 ? "Nenhum item precisa de reposição" : undefined}>Gerar Pedido</button>
       </div>
+      {semCusto.length > 0 && (
+        <div className="vivo-alert vivo-alert-warning" style={{ marginBottom: 12 }}>
+          <AlertTriangle size={16} />
+          <span>
+            <strong>{semCusto.length} item(ns) sem custo de nota</strong>
+            {semCustoNoPedido > 0 ? ` — ${semCustoNoPedido} precisa(m) de reposição e não entra(m) no valor do pedido.` : "."}
+            {" "}Cadastre na NOVA TABELA PRODUTOS 2.0 (aba da Natueu ou da Weley); a tabela é lida uma vez por dia ou pelo botão Sincronizar em Tabela de preços.
+          </span>
+        </div>
+      )}
+      {comCustoWeley > 0 && (
+        <p className="vivo-settings-hint" style={{ margin: "0 0 10px" }}>
+          {comCustoWeley} item(ns) usam o custo da tabela da Weley (coluna F), porque não têm custo na aba da Natueu — marcados com “W”.
+        </p>
+      )}
       <McBrandMonthCard fornecedor={fornecedor} settings={settings} capitalExcPct={brandExcessPct(products, fornecedor)} />
       <div className="vivo-table-wrap vivo-card">
         <table className="vivo-table vivo-table-compact">
@@ -2375,8 +2449,12 @@ function GeneratedOrderTab({ generatedOrder, products, settings, persistProducts
                     ? <span title={p.cxMaster ? `Calculado: ${Math.ceil(p.rawNeeded)} un — arredondado para múltiplo de ${p.cxMaster}` : ""}>{fmtNumber(p.needed)}</span>
                     : "—"}
                 </td>
-                <td className="num mono">{custoNota(p) ? fmtCurrency(custoNota(p)) : "—"}</td>
-                <td className={"num mono" + (p.valorCompra > 0 ? " vivo-value-positive" : "")}>{fmtCurrency(p.valorCompra)}</td>
+                <td className="num mono">
+                  {custoNota(p)
+                    ? <>{p.custoFonte === "weley" && <span title="Custo da tabela da Weley (coluna F, Custo -Desc): SKU sem custo na aba da Natueu" style={{ fontSize: 9, fontWeight: 700, color: "var(--amber)", marginRight: 4 }}>W</span>}{fmtCurrency(custoNota(p))}</>
+                    : <span className="vivo-below-min" title="Sem custo de nota na NOVA TABELA PRODUTOS 2.0">sem custo</span>}
+                </td>
+                <td className={"num mono" + (p.valorCompra > 0 ? " vivo-value-positive" : "")}>{p.needed > 0 && !custoNota(p) ? <span style={{ color: "#bbb" }}>—</span> : fmtCurrency(p.valorCompra)}</td>
                 {(() => {
                   const mi = mcItem(p.codigo);
                   if (!mi) return <td className="num mono" style={{ color: "#bbb" }}>—</td>;
