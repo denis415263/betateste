@@ -12,6 +12,7 @@ const K_PRODUCTS = "vivo:products";
 const K_HISTORY = "vivo:history";
 const K_SETTINGS = "vivo:settings";
 const K_ORDERS = "vivo:orders";
+const K_ATON = "vivo:aton"; // cadastro, estoque por armazém e vendas por dia lidos do Aton ERP
 
 function normalizeHeader(h) {
   return String(h || "")
@@ -785,29 +786,82 @@ export default function App() {
     await storageSet(K_ORDERS, next);
   }, []);
 
-  // Tabela de preços: sincroniza sozinha uma vez por dia, logo depois de carregar os dados.
-  // Aplica sobre o estado mais recente (refs) para não desfazer edições feitas durante a leitura.
+  // Tabela de preços (1x por dia) e Aton (a cada 6 h): sincronizam sozinhas depois de carregar os dados.
+  // Aplicam sobre o estado mais recente (refs) para não desfazer edições feitas durante a leitura.
   const productsRef = React.useRef(products);
   productsRef.current = products;
   const settingsRef = React.useRef(settings);
   settingsRef.current = settings;
+  const historyRef = React.useRef(history);
+  historyRef.current = history;
+  const sessaoRef = React.useRef(null);
+  sessaoRef.current = authed && loaded ? userId : null;
   const autoSyncDone = React.useRef(false);
+
+  const [atonStatus, setAtonStatus] = useState(null);
+  const atonRodando = React.useRef(false);
+  const runAtonSync = useCallback(async (manual) => {
+    if (atonRodando.current || IS_CLAUDE_ARTIFACT) return;
+    const sessao = sessaoRef.current;
+    if (!sessao) return;
+    atonRodando.current = true;
+    setAtonStatus({ running: true, etapa: "Preparando" });
+    let atual = null;
+    try {
+      const salvo = (await storageGet(K_ATON, null)) || {};
+      if (!manual && salvo.trava && Date.now() - salvo.trava < ATON_TRAVA_MS) { setAtonStatus(null); return; } // outra sessão sincronizando
+      atual = { ...salvo, trava: Date.now() };
+      await storageSet(K_ATON, atual);
+      const salvar = async (st) => {
+        if (sessaoRef.current !== sessao) throw new Error("Sessão encerrada durante a sincronização.");
+        atual = { ...st, trava: Date.now() };
+        await storageSet(K_ATON, atual);
+      };
+      const st = await atonSincronizar(atual, (p) => setAtonStatus({ running: true, ...p }), salvar);
+      // Só aplica se a mesma sessão continua aberta e os dados estão carregados (nunca sobre um estado vazio)
+      if (sessaoRef.current !== sessao || !Object.keys(productsRef.current).length) throw new Error("Sessão encerrada durante a sincronização.");
+      const now = Date.now();
+      const { next, completa, novos, atualizados } = atonAplicar(productsRef.current, st, now);
+      await persistProducts(next);
+      if (completa) {
+        const hoje = dayKey(now);
+        const evento = { id: uid(), ts: now, fonte: "aton", fileName: "Aton ERP (API) — estoque e vendas 30D", totalRows: atualizados + novos, importedRows: atualizados + novos, skippedNoSupplier: 0, newCount: novos, updatedCount: atualizados };
+        await persistHistory([evento, ...historyRef.current.filter((e) => !(e.fonte === "aton" && dayKey(e.ts) === hoje))]);
+      }
+      const info = { ts: now, completa, novos, atualizados, dias: Object.keys(st.vendasDia).length, auto: !manual };
+      await persistSettings({ ...settingsRef.current, atonSync: info });
+      atual = { ...st, trava: 0 };
+      await storageSet(K_ATON, atual);
+      setAtonStatus({ running: false, ok: true, ...info });
+    } catch (e) {
+      console.warn("Sincronização com o Aton falhou", e);
+      setAtonStatus({ running: false, erro: String(e.message || e) });
+      if (atual && sessaoRef.current === sessao) { try { await storageSet(K_ATON, { ...atual, trava: 0 }); } catch (x) { /* ignora */ } }
+    } finally {
+      atonRodando.current = false;
+    }
+  }, [persistProducts, persistHistory, persistSettings]);
+
   useEffect(() => {
     if (!authed) { autoSyncDone.current = false; return; }
     if (!loaded || autoSyncDone.current || IS_CLAUDE_ARTIFACT) return;
     autoSyncDone.current = true;
-    if (!Object.keys(productsRef.current).length || !produtosSyncVencido(settingsRef.current)) return;
+    if (!Object.keys(productsRef.current).length) return;
     (async () => {
-      try {
-        const j = await fetchProdutosSync();
-        const { next, info } = applyProdutosSync(productsRef.current, j);
-        await persistProducts(next);
-        await persistSettings({ ...settingsRef.current, produtosSync: { ...info, auto: true } });
-      } catch (e) {
-        console.warn("Sincronização automática da tabela de preços falhou", e);
+      if (produtosSyncVencido(settingsRef.current)) {
+        try {
+          const j = await fetchProdutosSync();
+          const { next, info } = applyProdutosSync(productsRef.current, j);
+          await persistProducts(next);
+          await persistSettings({ ...settingsRef.current, produtosSync: { ...info, auto: true } });
+        } catch (e) {
+          console.warn("Sincronização automática da tabela de preços falhou", e);
+        }
       }
+      const ultimo = settingsRef.current.atonSync ? settingsRef.current.atonSync.ts : 0;
+      if (Date.now() - (ultimo || 0) > ATON_INTERVALO_MS) await runAtonSync(false);
     })();
-  }, [authed, loaded, persistProducts, persistSettings]);
+  }, [authed, loaded, persistProducts, persistSettings, runAtonSync]);
 
   // Marca inativa (etiqueta do fornecedor) tira os SKUs dela das telas de análise, sem
   // alterar o cadastro. Essas telas recebem viewProducts; ao gravar, os SKUs escondidos
@@ -861,6 +915,13 @@ export default function App() {
         userEmail={sessionUser ? sessionUser.email : null}
         onLogout={supabase ? logout : null}
       />
+      {atonStatus && (atonStatus.running || atonStatus.erro) && !(mainTab === "relatorios" && subTab === "import") && (
+        <div className={"vivo-aton-pill" + (atonStatus.erro ? " is-error" : "")} role="status">
+          {atonStatus.erro
+            ? <>Aton: falhou ({atonStatus.erro}) <button onClick={() => setAtonStatus(null)} aria-label="Fechar">×</button></>
+            : <>Sincronizando com o Aton: {atonStatus.etapa}{atonStatus.total ? ` ${atonStatus.feito || 0}/${atonStatus.total}` : ""}</>}
+        </div>
+      )}
       <main className="vivo-main">
         {mainTab === "relatorios" && subTab === "import" && (
           <ImportTab
@@ -869,6 +930,9 @@ export default function App() {
             history={history}
             persistHistory={persistHistory}
             goToProducts={() => goTo("compras", "suppliers")}
+            atonInfo={settings.atonSync || null}
+            atonStatus={atonStatus}
+            onAtonSync={() => runAtonSync(true)}
           />
         )}
         {mainTab === "relatorios" && subTab === "prices" && (
@@ -1076,6 +1140,153 @@ function applyProdutosSync(products, j) {
   const notFound = Object.keys(j.rows).filter((sku) => !products[sku]).length;
   return { next, info: { ts: Date.now(), updated, notFound, reserva, totalTabela: j.total } };
 }
+// ───────── Aton ERP: estoque e vendas 30D pela API (substitui o upload diário do relatório) ─────────
+// Regras validadas contra o relatório "Análise Crítica" do Aton:
+//   estoque = armazéns 1, 2, 3, 4 e 11; vendas 30D = pedidos emitidos (data do pedido) dos 30 dias
+//   que terminam ontem, sem "cancelado no marketplace"; só produtos ativos, não-kit e com marca.
+const ATON_ARMAZENS = [1, 2, 3, 4, 11];
+const ATON_JANELA_DIAS = 30;
+const ATON_REBUSCA_DIAS = 3;                 // dias recentes lidos de novo (pedidos emitidos/cancelados depois)
+const ATON_INTERVALO_MS = 6 * 3600 * 1000;   // sincronização automática no máximo a cada 6 h
+const ATON_MAPA_MS = 7 * 86400000;           // cadastro relido 1x por semana
+const ATON_ESTOQUE_COMPLETO_MS = 7 * 86400000; // estoque completo 1x por semana; no resto, só o que mudou
+const ATON_TRAVA_MS = 20 * 60000;            // evita duas sincronizações ao mesmo tempo
+
+async function atonCall(acao, params) {
+  const r = await apiFetch("/api/aton", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ acao, ...params }) });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(j.error || `Erro ${r.status} ao consultar o Aton`);
+  return j;
+}
+function atonDiaBr(d) {
+  return `${String(d.getDate()).padStart(2, "0")}/${String(d.getMonth() + 1).padStart(2, "0")}/${d.getFullYear()}`;
+}
+// Os 30 dias que terminam ontem (como o relatório do Aton)
+function atonJanela(now = new Date()) {
+  const out = [];
+  for (let i = ATON_JANELA_DIAS; i >= 1; i--) {
+    const d = new Date(now.getFullYear(), now.getMonth(), now.getDate() - i);
+    out.push({ key: dayKey(d), br: atonDiaBr(d) });
+  }
+  return out;
+}
+
+// Lê o Aton e devolve o estado atualizado. salvar(estado) grava o progresso a cada etapa,
+// para uma sincronização interrompida continuar de onde parou.
+async function atonSincronizar(inicial, onProgress, salvar) {
+  const st = { mapa: null, mapaEm: 0, estoque: {}, estoqueEm: null, estoqueCompletoEm: 0, vendasDia: {}, ...inicial };
+
+  // 1. Cadastro: SKU → [código Aton, marca, descrição] dos produtos ativos que não são kit
+  if (!st.mapa || Date.now() - (st.mapaEm || 0) > ATON_MAPA_MS) {
+    const mapa = {};
+    let pagina = 1, lidos = 0, total = null;
+    while (pagina) {
+      onProgress({ etapa: "Cadastro de produtos", feito: lidos, total });
+      const r = await atonCall("produtos", { pagina, paginas: 10 });
+      total = r.total;
+      for (const p of r.itens) { lidos++; if (p.ativo && !p.kit && p.sku) mapa[p.sku] = [p.id, p.marca, p.descricao]; }
+      pagina = r.proxima;
+    }
+    st.mapa = mapa;
+    st.mapaEm = Date.now();
+    await salvar(st);
+  }
+
+  // 2. Estoque por armazém: completo 1x por semana; no resto, só o que mudou desde a última leitura
+  const ids = Object.values(st.mapa).map((m) => m[0]);
+  const hojeBr = atonDiaBr(new Date());
+  const completo = !st.estoqueEm || Date.now() - (st.estoqueCompletoEm || 0) > ATON_ESTOQUE_COMPLETO_MS;
+  const ler = completo ? ids : ids.filter((id) => !st.estoque[id]);
+  if (ler.length) {
+    const novo = completo ? {} : { ...st.estoque };
+    for (let i = 0; i < ler.length; i += 100) {
+      onProgress({ etapa: "Estoque", feito: i, total: ler.length });
+      const lote = ler.slice(i, i + 100);
+      const r = await atonCall("estoque", { ids: lote });
+      for (const id of lote) novo[id] = r.estoque[id] || {};
+    }
+    st.estoque = novo;
+    if (completo) st.estoqueCompletoEm = Date.now();
+  }
+  if (!completo) {
+    for (const [i, armazem] of ATON_ARMAZENS.entries()) {
+      onProgress({ etapa: "Estoque alterado", feito: i, total: ATON_ARMAZENS.length });
+      let pagina = 1;
+      while (pagina) {
+        const r = await atonCall("estoqueAlterado", { dataIni: st.estoqueEm, dataFim: hojeBr, armazem, pagina, paginas: 10 });
+        for (const [id, qtd] of r.itens) if (st.estoque[id]) st.estoque[id] = { ...st.estoque[id], [armazem]: qtd };
+        pagina = r.proxima;
+      }
+    }
+  }
+  st.estoqueEm = hojeBr;
+  await salvar(st);
+
+  // 3. Vendas por dia: dias que faltam na janela + os últimos dias de novo
+  const janela = atonJanela();
+  const recentes = new Set(janela.slice(-ATON_REBUSCA_DIAS).map((d) => d.key));
+  const buscar = janela.filter((d) => !st.vendasDia[d.key] || recentes.has(d.key));
+  for (const [i, d] of buscar.entries()) {
+    onProgress({ etapa: "Vendas", feito: i, total: buscar.length, detalhe: d.br });
+    const porSku = {};
+    let pagina = 1;
+    while (pagina) {
+      const r = await atonCall("pedidos", { dia: d.br, pagina, paginas: 4 });
+      for (const [sku, q] of Object.entries(r.porSku)) porSku[sku] = (porSku[sku] || 0) + q;
+      pagina = r.proxima;
+    }
+    st.vendasDia = { ...st.vendasDia, [d.key]: porSku };
+    await salvar(st);
+  }
+  const naJanela = new Set(janela.map((d) => d.key));
+  st.vendasDia = Object.fromEntries(Object.entries(st.vendasDia).filter(([k]) => naJanela.has(k)));
+  st.syncEm = Date.now();
+  return st;
+}
+
+// Aplica o estado do Aton nos produtos do Vívora, como a importação do relatório faria.
+// Vendas 30D só mudam quando os 30 dias estão completos; o estoque muda sempre.
+function atonAplicar(products, st, now = Date.now()) {
+  const janela = atonJanela(new Date(now));
+  const completa = janela.every((d) => st.vendasDia && st.vendasDia[d.key]);
+  const vendas = {};
+  if (completa) for (const d of janela) for (const [sku, q] of Object.entries(st.vendasDia[d.key])) vendas[sku] = (vendas[sku] || 0) + q;
+  const hoje = dayKey(now);
+  const next = { ...products };
+  let novos = 0, atualizados = 0;
+  for (const [sku, [id, marca, descricao]] of Object.entries(st.mapa || {})) {
+    if (!marca) continue; // no relatório, item sem fabricante fica de fora
+    const arm = st.estoque && st.estoque[id];
+    if (!arm) continue;
+    const est = ATON_ARMAZENS.reduce((acc, k) => acc + (Number(arm[k]) || 0), 0);
+    const ex = next[sku];
+    if (!ex) {
+      const v30 = vendas[sku] || 0;
+      if (!completa || (est <= 0 && !v30)) continue; // só cria SKU novo que tenha estoque ou venda
+      novos++;
+      next[sku] = {
+        codigo: sku, fornecedor: marca, item: descricao || sku, estoque: est,
+        precoCusto: undefined, custoLiquido: undefined, vendas30: v30,
+        coverageDaysOverride: null, lastUpdated: now, firstSeen: now, fonte: "aton",
+        salesHistory: [{ ts: now, vendas30: v30, estoque: est }],
+      };
+      continue;
+    }
+    atualizados++;
+    const v30 = completa ? (vendas[sku] || 0) : ex.vendas30;
+    const upd = { ...ex, fornecedor: marca || ex.fornecedor, item: descricao || ex.item, estoque: est, lastUpdated: now, fonte: "aton" };
+    // SKU inativado no Vívora só volta se tiver estoque ou venda
+    if (ex.inactive && (est > 0 || v30 > 0)) { upd.inactive = false; upd.inactivatedAt = undefined; }
+    if (completa) {
+      upd.vendas30 = v30;
+      const snap = { ts: now, vendas30: v30, estoque: est, custoLiquido: ex.custoLiquido, precoCusto: ex.precoCusto };
+      upd.salesHistory = [...(ex.salesHistory || []).filter((h) => dayKey(h.ts) !== hoje), snap];
+    }
+    next[sku] = upd;
+  }
+  return { next, completa, novos, atualizados };
+}
+
 // Sincroniza no máximo uma vez por dia (data local)
 function produtosSyncVencido(settings, now = new Date()) {
   const ts = settings?.produtosSync?.ts;
@@ -1276,7 +1487,38 @@ function detectPeriod(fileName, rows) {
   return 30;
 }
 
-function ImportTab({ products, persistProducts, history, persistHistory, goToProducts }) {
+function AtonSyncCard({ info, status, onSync }) {
+  const rodando = status && status.running;
+  const pct = rodando && status.total ? Math.round((100 * (status.feito || 0)) / status.total) : null;
+  return (
+    <div className="vivo-card" style={{ padding: "14px 16px", marginBottom: 18 }}>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
+        <div>
+          <strong style={{ fontSize: 13 }}>Sincronização com o Aton ERP</strong>
+          <div className="vivo-settings-hint" style={{ margin: "2px 0 0" }}>
+            Estoque (armazéns 1, 2, 3, 4 e 11) e vendas 30D (pedidos emitidos, sem cancelados no marketplace) lidos direto do Aton,
+            no lugar do relatório. Roda sozinha a cada 6 horas ao abrir o Vívora. O upload abaixo continua disponível para comparação.
+          </div>
+          <div className="vivo-settings-hint" style={{ margin: "6px 0 0" }}>
+            {rodando
+              ? <>Sincronizando: <strong>{status.etapa}</strong>{status.total ? ` — ${status.feito || 0} de ${status.total}${pct !== null ? ` (${pct}%)` : ""}` : ""}{status.detalhe ? ` · ${status.detalhe}` : ""}. Pode continuar usando o Vívora.</>
+              : info
+                ? <>Última sincronização: <strong>{fmtDate(info.ts)}</strong>{info.auto ? " (automática)" : ""} · {info.atualizados} SKUs atualizados{info.novos ? ` · ${info.novos} novos` : ""}{info.completa ? "" : ` · vendas 30D ainda incompletas (${info.dias} de ${ATON_JANELA_DIAS} dias lidos)`}</>
+                : "Ainda não sincronizado."}
+          </div>
+          {status && status.erro && (
+            <div className="vivo-settings-hint" style={{ margin: "6px 0 0", color: "var(--rust)" }}>Falhou: {status.erro}. Nada foi alterado nos produtos.</div>
+          )}
+        </div>
+        <button className={"vivo-btn vivo-btn-primary" + (rodando ? " vivo-btn-loading" : "")} onClick={onSync} disabled={rodando}>
+          {rodando ? "Sincronizando…" : "Sincronizar agora"}
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function ImportTab({ products, persistProducts, history, persistHistory, goToProducts, atonInfo, atonStatus, onAtonSync }) {
   const [pendingFiles, setPendingFiles] = useState([]);
   const [error, setError] = useState("");
   const [dragOver, setDragOver] = useState(false);
@@ -1494,6 +1736,8 @@ function ImportTab({ products, persistProducts, history, persistHistory, goToPro
         <h1>Importar relatório</h1>
         <p>Envie as planilhas exportadas do seu ERP (.xlsx ou .csv). Linhas sem fornecedor preenchido são descartadas automaticamente.</p>
       </header>
+
+      {onAtonSync && <AtonSyncCard info={atonInfo} status={atonStatus} onSync={onAtonSync} />}
 
       <div
         className={"vivo-dropzone" + (dragOver ? " is-drag" : "")}
@@ -5862,6 +6106,9 @@ const VIVO_CSS = `
 .vivo-auth-form input { border: 1px solid var(--line); border-radius: 7px; padding: 8px 10px; font-size: 14px; font-family: inherit; color: var(--ink); background: var(--card); }
 .vivo-auth-error { font-size: 12px; color: var(--rust); }
 .vivo-auth-text { font-size: 13px; color: var(--ink); margin: 0 0 14px; line-height: 1.45; }
+.vivo-aton-pill { position: fixed; right: 16px; bottom: 16px; z-index: 50; max-width: calc(100vw - 32px); background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 8px 12px; font-size: 12px; color: var(--ink-soft); box-shadow: 0 4px 14px rgba(0,0,0,0.08); }
+.vivo-aton-pill.is-error { color: var(--rust); border-color: var(--rust); }
+.vivo-aton-pill button { margin-left: 8px; border: none; background: none; color: inherit; font-size: 14px; cursor: pointer; }
 .vivo-save-error { position: sticky; top: 0; z-index: 60; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding: 10px 16px; background: var(--rust-soft); color: var(--rust); font-size: 13px; }
 .vivo-sidebar-user { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-bottom: 4px; }
 .vivo-sidebar-logout { background: none; border: 0; padding: 0; margin-bottom: 6px; color: inherit; font: inherit; text-decoration: underline; cursor: pointer; display: block; }
