@@ -30,4 +30,4 @@ async function requireUser(req, res) {
   return ok;
 }
 
-module.exports = { requireUser };
+module.exports = { requireUser, SUPABASE_URL, SUPABASE_ANON_KEY };

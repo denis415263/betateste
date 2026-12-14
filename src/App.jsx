@@ -5,7 +5,7 @@ import * as XLSX from "xlsx";
 import {
   Upload, Package, ShoppingCart, Search,
   ChevronDown, ChevronRight, AlertTriangle, CheckCircle2,
-  Settings, FileSpreadsheet, History, Trash2, Box, TrendingUp, TrendingDown, Minus, BarChart3, ExternalLink
+  Settings, FileSpreadsheet, History, Trash2, Box, TrendingUp, TrendingDown, Minus, BarChart3, ExternalLink, Landmark
 } from "lucide-react";
 
 const K_PRODUCTS = "vivo:products";
@@ -995,6 +995,7 @@ export default function App() {
           <MonitoredTab products={viewProducts} persistProducts={persistViewProducts} />
         )}
         {mainTab === "indicadores" && subTab === "reembolso-lv" && <ReembolsoLvTab />}
+        {mainTab === "financeiro" && subTab === "boletos" && <BoletosTab />}
       </main>
     </div>
   );
@@ -1050,6 +1051,14 @@ const NAV_STRUCTURE = [
     icon: BarChart3,
     subItems: [
       { id: "reembolso-lv", label: "Reembolso LV" },
+    ],
+  },
+  {
+    id: "financeiro",
+    label: "Financeiro",
+    icon: Landmark,
+    subItems: [
+      { id: "boletos", label: "Boletos" },
     ],
   },
 ];
@@ -3021,6 +3030,270 @@ function ReembolsoMonthlyChart({ series }) {
           )}
         </>)}
       </div>
+    </div>
+  );
+}
+
+// ===== Boletos (Banco Inter) para pedidos do Mercos =====
+// A rota /api/boletos busca o pedido no Aton, calcula as parcelas e registra no Inter.
+// Tudo é recalculado no servidor; aqui o usuário só confere e confirma.
+async function boletosCall(acao, params = {}) {
+  const r = await apiFetch("/api/boletos", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ acao, ...params }),
+  });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(j.error || `Erro ${r.status}`);
+  return j;
+}
+
+const fmtDataIso = (iso) => (iso ? iso.slice(0, 10).split("-").reverse().join("/") : "—");
+const fmtDoc = (d) => {
+  const s = String(d || "");
+  if (s.length === 14) return s.replace(/^(\d{2})(\d{3})(\d{3})(\d{4})(\d{2})$/, "$1.$2.$3/$4-$5");
+  if (s.length === 11) return s.replace(/^(\d{3})(\d{3})(\d{3})(\d{2})$/, "$1.$2.$3-$4");
+  return s || "—";
+};
+const SITUACAO_BOLETO = {
+  A_RECEBER: ["A receber", "vivo-badge-warn"],
+  ATRASADO: ["Atrasado", "vivo-badge-danger"],
+  RECEBIDO: ["Pago", "vivo-badge-ok"],
+  MARCADO_RECEBIDO: ["Marcado como pago", "vivo-badge-ok"],
+  CANCELADO: ["Cancelado", "vivo-badge-muted"],
+  EXPIRADO: ["Expirado", "vivo-badge-muted"],
+  EM_PROCESSAMENTO: ["Processando", "vivo-badge-flat"],
+};
+function SituacaoBoleto({ situacao, status }) {
+  if (status === "emitindo") return <span className="vivo-badge vivo-badge-flat">Emitindo…</span>;
+  if (status === "erro") return <span className="vivo-badge vivo-badge-danger">Erro</span>;
+  if (status === "cancelado") return <span className="vivo-badge vivo-badge-muted">Cancelado</span>;
+  const [label, cls] = SITUACAO_BOLETO[situacao] || [situacao || "Emitido", "vivo-badge-flat"];
+  return <span className={"vivo-badge " + cls}>{label}</span>;
+}
+
+function baixarPdf(base64, nome) {
+  const bin = atob(base64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  const url = URL.createObjectURL(new Blob([bytes], { type: "application/pdf" }));
+  const a = document.createElement("a");
+  a.href = url; a.download = nome; document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 30000);
+}
+
+function BoletosTab() {
+  const [numero, setNumero] = useState("");
+  const [buscando, setBuscando] = useState(false);
+  const [pedido, setPedido] = useState(null);
+  const [erro, setErro] = useState(null);
+  const [condicao, setCondicao] = useState("");
+  const [simulacao, setSimulacao] = useState(null);
+  const [calculando, setCalculando] = useState(false);
+  const [emitindo, setEmitindo] = useState(false);
+  const [resultado, setResultado] = useState(null);
+  const [lista, setLista] = useState({ loading: true, boletos: [], erro: null, aviso: null });
+  const [acaoLinha, setAcaoLinha] = useState(null); // id do boleto com PDF/cancelamento em andamento
+
+  const carregarLista = useCallback(() => {
+    setLista((s) => ({ ...s, loading: true, erro: null }));
+    boletosCall("listar")
+      .then((j) => setLista({ loading: false, boletos: j.boletos || [], erro: null, aviso: j.avisoInter || null }))
+      .catch((e) => setLista({ loading: false, boletos: [], erro: e.message, aviso: null }));
+  }, []);
+  useEffect(() => { carregarLista(); }, [carregarLista]);
+
+  const buscar = async (e) => {
+    if (e) e.preventDefault();
+    const n = numero.replace(/\D/g, "");
+    if (!n) return;
+    setBuscando(true); setErro(null); setPedido(null); setCondicao(""); setSimulacao(null); setResultado(null);
+    let p = null;
+    try { p = await boletosCall("pedido", { pedido: n }); setPedido(p); }
+    catch (err) { setErro(err.message); }
+    finally { setBuscando(false); }
+    // Nota com duplicatas: os boletos seguem a nota, já mostra as parcelas
+    if (p && p.condicaoNota && !p.bloqueios.length) escolherCondicao(p.condicaoNota, p);
+  };
+
+  const escolherCondicao = async (c, ped = pedido) => {
+    setCondicao(c); setSimulacao(null); setResultado(null); setErro(null);
+    if (!c || !ped) return;
+    setCalculando(true);
+    try { setSimulacao(await boletosCall("parcelas", { pedido: ped.pedido, condicao: c })); }
+    catch (err) { setErro(err.message); }
+    finally { setCalculando(false); }
+  };
+
+  const emitir = async () => {
+    if (!simulacao || emitindo) return;
+    const ps = simulacao.parcelas;
+    const resumo = ps.map((p) => `• Parcela ${p.parcela}: ${fmtCurrency(p.valor)} vence ${fmtDataIso(p.vencimento)}`).join("\n");
+    if (!window.confirm(`Emitir ${ps.length} boleto${ps.length > 1 ? "s" : ""} no Inter para ${pedido.pagador.nome}?\n\n${resumo}\n\nTotal ${fmtCurrency(simulacao.total)}`)) return;
+    setEmitindo(true); setErro(null);
+    try {
+      const j = await boletosCall("emitir", { pedido: pedido.pedido, condicao, esperado: ps.map((p) => ({ valor: p.valor, vencimento: p.vencimento })) });
+      setResultado(j.resultado);
+    } catch (err) { setErro(err.message); }
+    finally { setEmitindo(false); carregarLista(); }
+  };
+
+  const pdf = async (b) => {
+    setAcaoLinha(b.id);
+    try { const j = await boletosCall("pdf", { id: b.id }); baixarPdf(j.pdf, j.nome); }
+    catch (err) { window.alert("Não foi possível baixar o PDF: " + err.message); }
+    finally { setAcaoLinha(null); }
+  };
+
+  const cancelar = async (b) => {
+    const motivo = window.prompt(`Cancelar o boleto ${b.seu_numero} (${fmtCurrency(Number(b.valor))}, ${b.pagador_nome}) no Inter?\n\nMotivo:`, "Cancelado pelo Vívora");
+    if (motivo === null) return;
+    setAcaoLinha(b.id);
+    try { await boletosCall("cancelar", { id: b.id, motivo }); carregarLista(); }
+    catch (err) { window.alert("Não foi possível cancelar: " + err.message); }
+    finally { setAcaoLinha(null); }
+  };
+
+  const ex = pedido && pedido.existentes;
+  const temBloqueio = pedido && pedido.bloqueios.length > 0;
+  const emitidoOk = resultado && resultado.every((r) => r.ok);
+
+  return (
+    <div className="vivo-page">
+      <header className="vivo-page-head">
+        <h1>Boletos</h1>
+        <p>Emite boletos no Banco Inter para pedidos do Aton vindos do Mercos (vendas a prazo). Se a nota trouxer as duplicatas, os boletos seguem a nota; senão, vencimento = emissão da nota + dias da condição. Cartão e Pix não geram boleto.</p>
+      </header>
+
+      <div className="vivo-card" style={{ padding: 18, marginBottom: 20 }}>
+        <form onSubmit={buscar} style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
+          <div className="vivo-search" style={{ minWidth: 260 }}>
+            <Search size={15} />
+            <input placeholder="Nº do pedido no Aton" value={numero} onChange={(e) => setNumero(e.target.value)} inputMode="numeric" autoFocus />
+          </div>
+          <button type="submit" className="vivo-btn vivo-btn-primary" disabled={buscando || !numero.trim()}>{buscando ? "Buscando…" : "Buscar pedido"}</button>
+        </form>
+
+        {erro && <div className="vivo-mc-note vivo-mc-error" style={{ marginTop: 12 }}>{erro}</div>}
+
+        {pedido && (
+          <div style={{ marginTop: 16 }}>
+            <div className="vivo-boleto-dados">
+              <div><span>Pedido Aton</span><strong>{pedido.pedido}</strong></div>
+              <div><span>Origem</span><strong>{pedido.origem || "—"}{pedido.pedidoMercos ? ` nº ${pedido.pedidoMercos}` : ""}</strong></div>
+              <div><span>Cliente</span><strong>{pedido.pagador.nome || "—"}</strong><em>{fmtDoc(pedido.pagador.doc)} · {pedido.pagador.cidade}/{pedido.pagador.uf}</em></div>
+              <div><span>Nota fiscal</span><strong>{pedido.nota ? `${pedido.nota.numero}${pedido.nota.serie ? "-" + pedido.nota.serie : ""}` : "—"}</strong><em>{pedido.nota ? `emitida em ${fmtDataIso(pedido.nota.emissao)}` : "sem nota"}</em></div>
+              <div><span>Valor a cobrar</span><strong>{fmtCurrency(pedido.total)}</strong>{pedido.totalNota != null && <em>valor da nota</em>}</div>
+            </div>
+
+            {pedido.bloqueios.map((b) => <div key={b} className="vivo-mc-note vivo-mc-error" style={{ marginTop: 8 }}>⛔ {b}</div>)}
+            {pedido.avisos.map((a) => <div key={a} className="vivo-mc-note" style={{ marginTop: 8, color: "#7a4a10" }}>⚠️ {a}</div>)}
+
+            {ex && (ex.noInter.length > 0 || ex.doVivora.length > 0) && (
+              <div style={{ marginTop: 12 }}>
+                <div className="vivo-capital-chart-label" style={{ marginBottom: 6 }}>Boletos que já existem para esta nota</div>
+                <table className="vivo-table vivo-table-compact">
+                  <thead><tr><th>Seu número</th><th>Onde</th><th className="num">Vencimento</th><th className="num">Valor</th><th>Situação</th></tr></thead>
+                  <tbody>
+                    {ex.noInter.map((c) => (
+                      <tr key={c.codigo}><td className="mono">{c.seuNumero}</td><td>Inter</td><td className="num">{fmtDataIso(c.vencimento)}</td><td className="num">{fmtCurrency(c.valor)}</td><td><SituacaoBoleto situacao={c.situacao} /></td></tr>
+                    ))}
+                    {ex.doVivora.filter((x) => !x.inter_codigo).map((x) => (
+                      <tr key={"v" + x.id}><td className="mono">{x.seu_numero}</td><td>Vívora</td><td className="num">{fmtDataIso(x.vencimento)}</td><td className="num">{fmtCurrency(Number(x.valor))}</td><td><SituacaoBoleto status={x.status} /></td></tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+
+            {!temBloqueio && !emitidoOk && (
+              <div style={{ marginTop: 16, display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
+                <label className="vivo-period-select">
+                  Condição:
+                  <select className="vivo-select" value={condicao} onChange={(e) => escolherCondicao(e.target.value)} disabled={emitindo}>
+                    {!pedido.condicaoNota && <option value="">Escolha a condição do pedido…</option>}
+                    {pedido.condicoes.map((c) => <option key={c} value={c}>{c}</option>)}
+                  </select>
+                </label>
+                {calculando && <span className="vivo-mc-note" style={{ margin: 0 }}>Calculando…</span>}
+                {pedido.condicaoNota && <span className="vivo-mc-note" style={{ margin: 0 }}>A nota já traz as duplicatas: os boletos seguem os vencimentos e valores da nota.</span>}
+              </div>
+            )}
+
+            {simulacao && !emitidoOk && (
+              <div style={{ marginTop: 12 }}>
+                <table className="vivo-table vivo-table-compact">
+                  <thead><tr><th>Parcela</th><th>Seu número</th><th className="num">Dias</th><th className="num">Vencimento</th><th className="num">Valor</th></tr></thead>
+                  <tbody>
+                    {simulacao.parcelas.map((p) => (
+                      <tr key={p.parcela}><td>{p.parcela}/{simulacao.parcelas.length}</td><td className="mono">{p.seuNumero}</td><td className="num">{p.dias}</td><td className="num">{fmtDataIso(p.vencimento)}</td><td className="num">{fmtCurrency(p.valor)}</td></tr>
+                    ))}
+                  </tbody>
+                </table>
+                <div style={{ marginTop: 12, display: "flex", gap: 12, alignItems: "center" }}>
+                  <button className="vivo-btn vivo-btn-primary" onClick={emitir} disabled={emitindo}>
+                    {emitindo ? "Emitindo no Inter…" : `Emitir ${simulacao.parcelas.length > 1 ? simulacao.parcelas.length + " boletos" : "boleto"} no Inter`}
+                  </button>
+                  <span className="vivo-mc-note" style={{ margin: 0 }}>Multa 2% e juros 2% ao mês, iguais aos boletos manuais.</span>
+                </div>
+              </div>
+            )}
+
+            {resultado && (
+              <div style={{ marginTop: 12 }}>
+                {resultado.map((r) => (
+                  <div key={r.parcela} className={"vivo-mc-note" + (r.ok ? "" : " vivo-mc-error")} style={{ marginTop: 4, color: r.ok ? "#3c6b2a" : undefined }}>
+                    {r.ok ? `✅ Parcela ${r.parcela} emitida no Inter.` : `⛔ Parcela ${r.parcela}: ${r.erro}`}
+                  </div>
+                ))}
+                {emitidoOk && <div className="vivo-mc-note" style={{ marginTop: 6 }}>Baixe o PDF na lista abaixo para enviar ao cliente.</div>}
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+
+      <div className="vivo-toolbar" style={{ marginBottom: 8, display: "flex", gap: 12, alignItems: "center" }}>
+        <div className="vivo-capital-chart-label">Emitidos pelo Vívora</div>
+        <a href="#" className="vivo-mc-note" style={{ margin: 0 }} onClick={(e) => { e.preventDefault(); carregarLista(); }}>{lista.loading ? "atualizando…" : "atualizar"}</a>
+      </div>
+      {lista.erro && <div className="vivo-mc-note vivo-mc-error">Não foi possível carregar os boletos: {lista.erro}</div>}
+      {lista.aviso && <div className="vivo-mc-note" style={{ color: "#7a4a10" }}>⚠️ {lista.aviso}</div>}
+      {!lista.erro && !lista.loading && lista.boletos.length === 0 && <div className="vivo-mc-note">Nenhum boleto emitido pelo Vívora ainda.</div>}
+      {lista.boletos.length > 0 && (
+        <div className="vivo-table-wrap vivo-card">
+          <table className="vivo-table vivo-table-compact">
+            <thead>
+              <tr>
+                <th className="num">Emitido</th><th className="mono">Pedido</th><th className="mono">Seu número</th><th>Cliente</th>
+                <th>Condição</th><th className="num">Vencimento</th><th className="num">Valor</th><th>Situação</th><th></th>
+              </tr>
+            </thead>
+            <tbody>
+              {lista.boletos.map((b) => (
+                <tr key={b.id} title={b.erro || ""}>
+                  <td className="num">{fmtDataIso(b.criado_em)}</td>
+                  <td className="mono">{b.pedido}</td>
+                  <td className="mono">{b.seu_numero}</td>
+                  <td>{b.pagador_nome}</td>
+                  <td>{b.condicao} · {b.parcela}/{b.parcelas}</td>
+                  <td className="num">{fmtDataIso(b.vencimento)}</td>
+                  <td className="num">{fmtCurrency(Number(b.valor))}</td>
+                  <td><SituacaoBoleto situacao={b.situacao} status={b.status} /></td>
+                  <td style={{ whiteSpace: "nowrap" }}>
+                    {b.inter_codigo && b.status !== "cancelado" && (<>
+                      <button className="vivo-btn vivo-btn-ghost" style={{ padding: "2px 8px", fontSize: 11 }} disabled={acaoLinha === b.id} onClick={() => pdf(b)}>PDF</button>
+                      {(b.situacao === "A_RECEBER" || b.situacao === "ATRASADO") && (
+                        <button className="vivo-btn vivo-btn-ghost" style={{ padding: "2px 8px", fontSize: 11, marginLeft: 4 }} disabled={acaoLinha === b.id} onClick={() => cancelar(b)}>Cancelar</button>
+                      )}
+                    </>)}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
     </div>
   );
 }
@@ -6300,6 +6573,11 @@ const VIVO_CSS = `
 .vivo-mc-note { font-size: 11px; color: var(--ink-soft); margin-top: 8px; }
 .vivo-mc-note a { color: var(--olive-dark); }
 .vivo-mc-error { color: var(--rust); }
+.vivo-boleto-dados { display: flex; flex-wrap: wrap; gap: 10px 28px; }
+.vivo-boleto-dados > div { display: flex; flex-direction: column; gap: 2px; min-width: 120px; }
+.vivo-boleto-dados span { font-size: 11px; color: var(--ink-soft); text-transform: uppercase; letter-spacing: .04em; }
+.vivo-boleto-dados strong { font-size: 14px; color: var(--ink); font-weight: 600; }
+.vivo-boleto-dados em { font-size: 12px; color: var(--ink-soft); font-style: normal; }
 .vivo-mc-link { font-size: 12px; color: var(--ink); background: var(--paper); border: 1px dashed var(--line); border-radius: 8px; padding: 10px 12px; margin-top: 6px; }
 .vivo-mc-table { margin-top: 12px; }
 .vivo-mc-table tr.is-provisional td { color: var(--ink-soft); }
