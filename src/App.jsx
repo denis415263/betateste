@@ -3120,7 +3120,7 @@ async function mercosMesclarAgora(novos, diasLidos, mudar) {
   const pedidos = { ...st.pedidos };
   for (const p of novos) {
     const ant = pedidos[p.pedido];
-    pedidos[p.pedido] = ant && ant.nota && !p.nota ? { ...p, nota: ant.nota, emissao: ant.emissao } : { ...(ant || {}), ...p };
+    pedidos[p.pedido] = ant ? { ...ant, ...p, ...(ant.nota && !p.nota ? { nota: ant.nota, emissao: ant.emissao } : {}) } : p;
   }
   const limite = dayKey(Date.now() - MERCOS_GUARDA_DIAS * 86400000);
   for (const [k, p] of Object.entries(pedidos)) if (p.data && p.data < limite) delete pedidos[k];
@@ -3547,7 +3547,9 @@ const TIPOS_ENTREGA = [
   { value: "entregue", label: "Já entregue" },
 ];
 
-function rotasVazio() { return { config: { base: ROTAS_BASE_PADRAO, valorKm: ROTAS_VALOR_KM_PADRAO }, tipos: {}, rotas: [] }; }
+// frete[pedido] = { paga: "cif" | "fob", valor (transportadora), e um retrato do pedido para o relatório }
+function rotasVazio() { return { config: { base: ROTAS_BASE_PADRAO, valorKm: ROTAS_VALOR_KM_PADRAO }, tipos: {}, frete: {}, rotas: [] }; }
+const retratoPedido = (p) => ({ data: p.data, cliente: p.cliente, total: p.total, bairro: p.bairro || "", cidade: p.cidade || "" });
 
 // Lê, muda e grava vivo:rotas — uma alteração por vez
 let _rotasFila = Promise.resolve();
@@ -3588,14 +3590,18 @@ function linksGoogleMaps(rota) {
 
 // Custo de cada entrega: custo da rota dividido na proporção da distância base ↔ cliente.
 // Em centavos, com as sobras distribuídas para a soma bater exatamente com o total.
+// Paradas FOB (o cliente paga o frete) ficam fora do rateio: peso zero.
 function ratearCusto(total, paradas) {
   const totalC = Math.round(total * 100);
-  const pesos = paradas.map((p) => Math.max(0, p.distBase || 0));
+  const cif = paradas.map((p) => !p.fob);
+  const nCif = cif.filter(Boolean).length;
+  if (!nCif) return paradas.map(() => 0);
+  const pesos = paradas.map((p, i) => (cif[i] ? Math.max(0, p.distBase || 0) : 0));
   const soma = pesos.reduce((x, y) => x + y, 0);
-  const brutos = paradas.map((_, i) => (soma > 0 ? (totalC * pesos[i]) / soma : totalC / paradas.length));
+  const brutos = paradas.map((_, i) => (!cif[i] ? 0 : soma > 0 ? (totalC * pesos[i]) / soma : totalC / nCif));
   const base = brutos.map(Math.floor);
   let falta = totalC - base.reduce((x, y) => x + y, 0);
-  const ordem = brutos.map((v, i) => [v - Math.floor(v), i]).sort((x, y) => y[0] - x[0]);
+  const ordem = brutos.map((v, i) => [v - Math.floor(v), i]).filter(([, i]) => cif[i]).sort((x, y) => y[0] - x[0]);
   for (let k = 0; falta > 0; k++, falta--) base[ordem[k % ordem.length][1]]++;
   return base.map((c) => c / 100);
 }
@@ -3607,9 +3613,12 @@ function textoWhatsApp(rota) {
   return linhas.join("\n");
 }
 
-function RotaResultado({ rota, valorKm, onFechar, fechada, fechando }) {
+function RotaResultado({ rota, valorKm, onFechar, fechada, fechando, frete }) {
   const custo = Math.round((rota.metros / 1000) * valorKm * 100) / 100;
-  const rateio = ratearCusto(custo, rota.paradas);
+  // rota fechada guarda o FOB de cada parada; rota nova usa o que está marcado na lista
+  const ehFob = (p) => (p.paga ? p.paga === "fob" : !!(frete && frete[p.pedido] && frete[p.pedido].paga === "fob"));
+  const rateio = ratearCusto(custo, rota.paradas.map((p) => ({ ...p, fob: ehFob(p) })));
+  const nFob = rota.paradas.filter(ehFob).length;
   const links = linksGoogleMaps(rota);
   const copiar = async () => {
     try { await navigator.clipboard.writeText(textoWhatsApp(rota)); window.alert("Texto copiado. Cole no WhatsApp do motorista."); }
@@ -3639,7 +3648,8 @@ function RotaResultado({ rota, valorKm, onFechar, fechada, fechando }) {
 
       {rota.mapa && <img className="vivo-rota-mapa" src={`data:image/png;base64,${rota.mapa}`} alt="Mapa da rota" />}
 
-      <table className="vivo-table vivo-table-compact" style={{ marginTop: 12 }}>
+      <div style={{ overflowX: "auto", marginTop: 12 }}>
+      <table className="vivo-table vivo-table-compact">
         <thead><tr><th>#</th><th className="mono">Pedido</th><th>Cliente</th><th>Endereço</th><th className="num">Trecho</th><th className="num">Dist. da base</th><th className="num">Custo da entrega</th></tr></thead>
         <tbody>
           <tr><td><strong>B</strong></td><td colSpan={3}>Saída da base — {rota.base.texto}</td><td className="num">—</td><td></td><td></td></tr>
@@ -3647,22 +3657,42 @@ function RotaResultado({ rota, valorKm, onFechar, fechada, fechando }) {
             <tr key={p.pedido}>
               <td><strong>{p.rotulo}</strong></td>
               <td className="mono">{p.pedido}</td>
-              <td>{p.cliente}</td>
-              <td>{p.endereco}{p.avisos && p.avisos.length > 0 && <div className="vivo-no-print" style={{ color: "#7a4a10", fontSize: 11 }}>⚠️ {p.avisos.join("; ")}: confira no mapa</div>}</td>
+              <td style={{ whiteSpace: "normal", minWidth: 140 }}>{p.cliente}</td>
+              <td style={{ whiteSpace: "normal", minWidth: 220 }}>{p.endereco}{p.avisos && p.avisos.length > 0 && <div className="vivo-no-print" style={{ color: "#7a4a10", fontSize: 11 }}>⚠️ {p.avisos.join("; ")}: confira no mapa</div>}</td>
               <td className="num">{fmtKm(p.metros)}</td>
               <td className="num">{p.distBase != null ? fmtKm(p.distBase) : "—"}</td>
-              <td className="num">{fmtCurrency(p.custo != null ? p.custo : rateio[i])}</td>
+              <td className="num">{ehFob(p) ? <span className="vivo-badge vivo-badge-muted">FOB · cliente paga</span> : fmtCurrency(p.custo != null ? p.custo : rateio[i])}</td>
             </tr>
           ))}
           <tr><td><strong>B</strong></td><td colSpan={3}>Volta para a base</td><td className="num">{fmtKm(rota.volta.metros)}</td><td></td><td></td></tr>
           <tr><td colSpan={4} style={{ textAlign: "right" }}><strong>Total</strong></td><td className="num"><strong>{fmtKm(rota.metros)}</strong></td><td></td><td className="num"><strong>{fmtCurrency(custo)}</strong></td></tr>
         </tbody>
       </table>
+      </div>
       <div className="vivo-mc-note" style={{ marginTop: 8 }}>
         Ordem calculada para a menor distância saindo da base e voltando. Distâncias de carro calculadas pelo Google Maps (sem trânsito).
-        Custo = {fmtKm(rota.metros)} × {fmtCurrency(valorKm)} = {fmtCurrency(custo)}. Custo de cada entrega = custo da rota dividido na proporção da distância de carro da base até o cliente (média de ida e volta).
+        Custo = {fmtKm(rota.metros)} × {fmtCurrency(valorKm)} = {fmtCurrency(custo)}. Custo de cada entrega = custo da rota dividido na proporção da distância de carro da base até o cliente (média de ida e volta){nFob > 0 ? `, só entre as paradas CIF (${nFob} parada${nFob > 1 ? "s" : ""} FOB fora do rateio)` : ""}.
       </div>
     </div>
+  );
+}
+
+// Campo de valor do frete: grava ao sair do campo (aceita "12,50")
+function ValorFrete({ valor, onSalvar }) {
+  const [txt, setTxt] = useState(valor != null ? String(valor).replace(".", ",") : "");
+  useEffect(() => { setTxt(valor != null ? String(valor).replace(".", ",") : ""); }, [valor]);
+  const gravar = () => {
+    const t = txt.trim();
+    // "1.234,56" ou "12,50" (vírgula decimal) e também "12.50"
+    const v = t === "" ? null : Number(t.includes(",") ? t.replace(/\./g, "").replace(",", ".") : t);
+    if (t !== "" && !(v >= 0)) { window.alert("Valor de frete inválido."); return; }
+    if (v !== valor) onSalvar(v);
+  };
+  return (
+    <span className="vivo-search" style={{ display: "inline-flex", minWidth: 0, width: 92, padding: "2px 6px", marginLeft: 4, verticalAlign: "middle" }}>
+      <span style={{ fontSize: 11 }}>R$</span>
+      <input value={txt} onChange={(e) => setTxt(e.target.value)} onBlur={gravar} onKeyDown={(e) => { if (e.key === "Enter") e.target.blur(); }} inputMode="decimal" placeholder="frete" style={{ width: 56, fontSize: 12 }} />
+    </span>
   );
 }
 
@@ -3690,7 +3720,15 @@ function RotasTab() {
     try {
       const s = { ...rotasVazio(), ...((await storageGet(K_ROTAS, null)) || {}) };
       setSt(s); setBaseTxt(s.config.base); setValorTxt(String(s.config.valorKm).replace(".", ","));
-      await mercosAtualizar(forcar, setLendo, setMercos);
+      let base = await mercosAtualizar(forcar, setLendo, setMercos);
+      // pedidos lidos antes de a lista guardar bairro/cidade: completa pelo Aton (20 por vez)
+      const limiteJanela = dayKey(Date.now() - MERCOS_JANELA_DIAS * 86400000);
+      const faltam = Object.values(base.pedidos).filter((p) => p.data >= limiteJanela && p.cidade === undefined && !/CANCEL/i.test(p.status || "")).map((p) => p.pedido);
+      for (let i = 0; i < faltam.length && i < 100; i += 20) {
+        setLendo(`Completando bairro e cidade… ${Math.min(faltam.length, i + 20)}/${Math.min(faltam.length, 100)}`);
+        const j = await rotasCall("enderecos", { pedidos: faltam.slice(i, i + 20) });
+        if (j.enderecos.length) { base = await mercosMesclar(j.enderecos); setMercos(base); }
+      }
     } catch (e) { setErro(String(e.message || e)); }
     finally { setLendo(null); rodando.current = false; }
   }, []);
@@ -3720,10 +3758,25 @@ function RotasTab() {
 
   const mudarTipo = async (p, tipo) => {
     try {
-      setSt(await rotasMudar((s) => { const tipos = { ...s.tipos }; if (tipo) tipos[p.pedido] = tipo; else delete tipos[p.pedido]; return { ...s, tipos }; }));
+      setSt(await rotasMudar((s) => {
+        const tipos = { ...s.tipos }; if (tipo) tipos[p.pedido] = tipo; else delete tipos[p.pedido];
+        const frete = { ...(s.frete || {}) }; frete[p.pedido] = { ...(frete[p.pedido] || {}), ...retratoPedido(p) };
+        return { ...s, tipos, frete };
+      }));
       if (tipo) setSel((x) => { const n = new Set(x); n.delete(p.pedido); return n; });
     } catch (e) { window.alert("Não foi possível salvar: " + e.message); }
   };
+
+  const mudarFrete = async (p, mudanca) => {
+    try {
+      setSt(await rotasMudar((s) => {
+        const frete = { ...(s.frete || {}) };
+        frete[p.pedido] = { ...(frete[p.pedido] || {}), ...retratoPedido(p), ...mudanca };
+        return { ...s, frete };
+      }));
+    } catch (e) { window.alert("Não foi possível salvar: " + e.message); }
+  };
+  const fretePg = (n) => (st && st.frete && st.frete[n] && st.frete[n].paga) || "cif";
 
   const alternar = (n) => setSel((x) => { const s = new Set(x); if (s.has(n)) s.delete(n); else s.add(n); return s; });
 
@@ -3745,14 +3798,14 @@ function RotasTab() {
     if (!window.confirm(`Fechar a rota de ${fmtDataIso(rota.data)}?\n\n${rota.paradas.length} paradas · ${fmtKm(rota.metros)} · ${fmtCurrency(custo)}\n\nOs pedidos dela não poderão entrar em outra rota.`)) return;
     setFechando(true);
     try {
-      const rateio = ratearCusto(custo, rota.paradas);
+      const rateio = ratearCusto(custo, rota.paradas.map((p) => ({ ...p, fob: fretePg(p.pedido) === "fob" })));
       const info = mercos ? mercos.pedidos : {};
       const registro = {
         id: Date.now(), data: rota.data, fechadaEm: Date.now(), valorKm, custo,
         base: { texto: rota.base.texto, lat: rota.base.lat, lng: rota.base.lng },
         paradas: rota.paradas.map((p, i) => ({
           pedido: p.pedido, cliente: p.cliente, nota: p.nota, endereco: p.endereco, bairro: p.bairro, cidade: p.cidade,
-          lat: p.lat, lng: p.lng, rotulo: p.rotulo, metros: p.metros, distBase: p.distBase, custo: rateio[i],
+          lat: p.lat, lng: p.lng, rotulo: p.rotulo, metros: p.metros, distBase: p.distBase, custo: rateio[i], paga: fretePg(p.pedido),
           valorPedido: p.total != null ? p.total : (info[p.pedido] && info[p.pedido].total) || null,
         })),
         volta: rota.volta, metros: rota.metros, segundos: rota.segundos, polyline: rota.polyline,
@@ -3785,17 +3838,44 @@ function RotasTab() {
   };
 
   // Relatório: custo de cada entrega das rotas fechadas no mês escolhido
+  // Todas as entregas com custo conhecido: paradas das rotas fechadas (mês da rota) e pedidos de
+  // transportadora ou retirada (mês do pedido). FOB = o cliente paga, custo zero para a Natueu.
+  const todasEntregas = useMemo(() => {
+    if (!st) return [];
+    const out = [];
+    const naRota = new Set();
+    for (const r of st.rotas || []) for (const p of r.paradas) {
+      naRota.add(p.pedido);
+      const fob = p.paga === "fob";
+      out.push({ chave: r.id + "-" + p.pedido, data: r.data, pedido: p.pedido, cliente: p.cliente, bairro: p.bairro, cidade: p.cidade,
+        tipo: fob ? "Rota própria · FOB" : "Rota própria", grupo: "rota", fob, distBase: p.distBase, custo: fob ? 0 : p.custo || 0, valorPedido: p.valorPedido });
+    }
+    for (const [n, tipo] of Object.entries(st.tipos || {})) {
+      if (naRota.has(Number(n)) || (tipo !== "transportadora" && tipo !== "retira")) continue;
+      const f = (st.frete || {})[n] || {};
+      if (!f.data) continue;
+      const fob = (f.paga || "cif") === "fob";
+      const semValor = tipo === "transportadora" && !fob && !(f.valor >= 0);
+      out.push({ chave: "t-" + n, data: f.data, pedido: Number(n), cliente: f.cliente, bairro: f.bairro, cidade: f.cidade,
+        tipo: tipo === "retira" ? "Cliente retira" : fob ? "Transportadora · FOB" : "Transportadora · CIF", grupo: tipo,
+        fob, semValor, distBase: null, custo: tipo === "retira" || fob ? 0 : f.valor || 0, valorPedido: f.total });
+    }
+    return out;
+  }, [st]);
   const meses = useMemo(() => {
     const s = new Set([monthKeyOf(Date.now())]);
-    for (const r of (st && st.rotas) || []) s.add(r.data.slice(0, 7));
+    for (const e of todasEntregas) s.add(e.data.slice(0, 7));
     return [...s].sort().reverse();
-  }, [st]);
-  const entregasMes = useMemo(() => ((st && st.rotas) || [])
-    .filter((r) => r.data.slice(0, 7) === mesRelatorio)
-    .flatMap((r) => r.paradas.map((p) => ({ ...p, data: r.data, rotaId: r.id })))
-    .sort((x, y) => y.data.localeCompare(x.data) || x.rotulo.localeCompare(y.rotulo)), [st, mesRelatorio]);
-  const somaCusto = entregasMes.reduce((x, p) => x + (p.custo || 0), 0);
-  const somaValor = entregasMes.reduce((x, p) => x + (p.valorPedido || 0), 0);
+  }, [todasEntregas]);
+  const entregasMes = todasEntregas.filter((e) => e.data.slice(0, 7) === mesRelatorio)
+    .sort((x, y) => y.data.localeCompare(x.data) || x.pedido - y.pedido);
+  const pagas = entregasMes.filter((e) => e.grupo !== "retira" && !e.fob && !e.semValor); // a Natueu pagou o frete
+  const somaCusto = pagas.reduce((x, p) => x + (p.custo || 0), 0);
+  const somaValor = pagas.reduce((x, p) => x + (p.valorPedido || 0), 0);
+  const custoRota = pagas.filter((e) => e.grupo === "rota").reduce((x, p) => x + p.custo, 0);
+  const custoTransp = pagas.filter((e) => e.grupo === "transportadora").reduce((x, p) => x + p.custo, 0);
+  const nSemCusto = entregasMes.filter((e) => e.fob || e.grupo === "retira").length;
+  const nSemValor = entregasMes.filter((e) => e.semValor).length;
   const rotasMes = ((st && st.rotas) || []).filter((r) => r.data.slice(0, 7) === mesRelatorio);
   const kmMes = rotasMes.reduce((x, r) => x + r.metros, 0);
   const pct = (c, v) => (v > 0 ? `${((c / v) * 100).toLocaleString("pt-BR", { maximumFractionDigits: 1 })}%` : "—");
@@ -3809,7 +3889,7 @@ function RotasTab() {
 
       {erro && <div className="vivo-mc-note vivo-mc-error vivo-no-print" style={{ marginBottom: 12 }}>{erro}</div>}
 
-      {rota && <RotaResultado rota={rota} valorKm={rota.valorKm != null ? rota.valorKm : valorKm} onFechar={rota.id ? null : fechar} fechada={rotaFechada} fechando={fechando} />}
+      {rota && <RotaResultado rota={rota} valorKm={rota.valorKm != null ? rota.valorKm : valorKm} onFechar={rota.id ? null : fechar} fechada={rotaFechada} fechando={fechando} frete={st && st.frete} />}
       {rota && rota.problemas && rota.problemas.length > 0 && (
         <div className="vivo-card vivo-no-print" style={{ padding: 14, marginBottom: 20 }}>
           <div className="vivo-capital-chart-label" style={{ marginBottom: 6 }}>Pedidos que ficaram fora da rota</div>
@@ -3833,16 +3913,16 @@ function RotasTab() {
         {mercos && lista.length === 0 && <div className="vivo-mc-note">Nenhum pedido{soGrandeSP ? " da capital e Grande SP" : ""} nesta lista.</div>}
         {mercos && lista.length > 0 && (
           <table className="vivo-table vivo-table-compact">
-            <thead><tr><th></th><th className="num">Data</th><th className="mono">Pedido</th><th>Cliente</th><th>Bairro</th><th>Cidade</th><th className="num">Valor</th><th>Entrega</th></tr></thead>
+            <thead><tr><th></th><th className="num">Data</th><th className="mono">Pedido</th><th>Cliente</th><th>Bairro</th><th>Cidade</th><th className="num">Valor</th><th>Entrega</th><th>Frete</th></tr></thead>
             <tbody>
               {lista.map((p) => (
                 <tr key={p.pedido} onClick={(e) => { if (!verOcultos && e.target.tagName !== "SELECT" && e.target.tagName !== "OPTION") alternar(p.pedido); }} style={{ cursor: verOcultos ? "default" : "pointer" }}>
                   <td>{!verOcultos && <input type="checkbox" checked={sel.has(p.pedido)} onChange={() => alternar(p.pedido)} onClick={(e) => e.stopPropagation()} />}</td>
                   <td className="num">{fmtDataIso(p.data)}</td>
                   <td className="mono">{p.pedido}</td>
-                  <td>{p.cliente}</td>
-                  <td>{p.bairro || "—"}</td>
-                  <td>{p.cidade ? `${p.cidade}${p.uf ? "/" + p.uf : ""}` : "—"}</td>
+                  <td style={{ whiteSpace: "normal", minWidth: 140 }}>{p.cliente}</td>
+                  <td style={{ whiteSpace: "normal" }}>{p.bairro || "—"}</td>
+                  <td style={{ whiteSpace: "normal" }}>{p.cidade ? `${p.cidade}${p.uf ? "/" + p.uf : ""}` : "—"}</td>
                   <td className="num">{fmtCurrency(p.total)}</td>
                   <td>
                     {emRota[p.pedido] ? <span className="vivo-badge vivo-badge-flat">em rota de {fmtDataIso(emRota[p.pedido])}</span> : (
@@ -3850,6 +3930,17 @@ function RotasTab() {
                         {TIPOS_ENTREGA.map((t) => <option key={t.value} value={t.value}>{t.label}</option>)}
                       </select>
                     )}
+                  </td>
+                  <td style={{ whiteSpace: "nowrap" }} onClick={(e) => e.stopPropagation()}>
+                    {(st && st.tipos[p.pedido]) === "retira" || (st && st.tipos[p.pedido]) === "entregue" ? <span className="mono">—</span> : (<>
+                      <select className="vivo-select" style={{ padding: "2px 6px", fontSize: 12 }} value={fretePg(p.pedido)} onChange={(e) => mudarFrete(p, { paga: e.target.value })} title="CIF: a Natueu paga o frete · FOB: o cliente paga">
+                        <option value="cif">CIF</option>
+                        <option value="fob">FOB</option>
+                      </select>
+                      {(st && st.tipos[p.pedido]) === "transportadora" && (
+                        <ValorFrete valor={st.frete && st.frete[p.pedido] ? st.frete[p.pedido].valor : null} onSalvar={(v) => mudarFrete(p, { valor: v })} />
+                      )}
+                    </>)}
                   </td>
                 </tr>
               ))}
@@ -3903,7 +3994,7 @@ function RotasTab() {
         </div>
       )}
 
-      {st && st.rotas.length > 0 && (
+      {todasEntregas.length > 0 && (
         <div className="vivo-no-print" style={{ marginTop: 20 }}>
           <div style={{ display: "flex", gap: 12, alignItems: "center", flexWrap: "wrap", marginBottom: 8 }}>
             <div className="vivo-capital-chart-label">Custo por entrega</div>
@@ -3912,29 +4003,31 @@ function RotasTab() {
             </select>
           </div>
           <div className="vivo-supplier-kpis" style={{ marginBottom: 12 }}>
-            <div className="vivo-kpi-card"><span className="vivo-kpi-label">Entregas</span><span className="vivo-kpi-value">{entregasMes.length}</span><span className="vivo-kpi-sub">{rotasMes.length} rota{rotasMes.length === 1 ? "" : "s"} · {fmtKm(kmMes)}</span></div>
-            <div className="vivo-kpi-card"><span className="vivo-kpi-label">Custo total de entrega</span><span className="vivo-kpi-value">{fmtCurrency(somaCusto)}</span></div>
-            <div className="vivo-kpi-card"><span className="vivo-kpi-label">Custo médio por entrega</span><span className="vivo-kpi-value">{fmtCurrency(entregasMes.length ? somaCusto / entregasMes.length : 0)}</span></div>
-            <div className="vivo-kpi-card"><span className="vivo-kpi-label">Frete / valor dos pedidos</span><span className="vivo-kpi-value">{pct(somaCusto, somaValor)}</span><span className="vivo-kpi-sub">{fmtCurrency(somaValor)} em pedidos</span></div>
+            <div className="vivo-kpi-card"><span className="vivo-kpi-label">Entregas</span><span className="vivo-kpi-value">{entregasMes.length}</span><span className="vivo-kpi-sub">{rotasMes.length} rota{rotasMes.length === 1 ? "" : "s"} própria{rotasMes.length === 1 ? "" : "s"} · {fmtKm(kmMes)}</span></div>
+            <div className="vivo-kpi-card"><span className="vivo-kpi-label">Custo de entrega (Natueu)</span><span className="vivo-kpi-value">{fmtCurrency(somaCusto)}</span><span className="vivo-kpi-sub">Rota própria {fmtCurrency(custoRota)} · Transportadora {fmtCurrency(custoTransp)}</span></div>
+            <div className="vivo-kpi-card"><span className="vivo-kpi-label">Custo médio por entrega paga</span><span className="vivo-kpi-value">{fmtCurrency(pagas.length ? somaCusto / pagas.length : 0)}</span><span className="vivo-kpi-sub">{nSemCusto} sem custo (FOB ou retirada)</span></div>
+            <div className="vivo-kpi-card"><span className="vivo-kpi-label">Frete / valor dos pedidos</span><span className="vivo-kpi-value">{pct(somaCusto, somaValor)}</span><span className="vivo-kpi-sub">só entregas pagas pela Natueu</span></div>
           </div>
-          {entregasMes.length === 0 ? <div className="vivo-mc-note">Nenhuma rota fechada em {mcMonthLabel(mesRelatorio, true)}.</div> : (
+          {nSemValor > 0 && <div className="vivo-mc-note" style={{ color: "#7a4a10", marginBottom: 8 }}>⚠️ {nSemValor} pedido{nSemValor > 1 ? "s" : ""} de transportadora CIF sem valor de frete: preencha na lista "fora da rota" para entrar no custo.</div>}
+          {entregasMes.length === 0 ? <div className="vivo-mc-note">Nenhuma entrega registrada em {mcMonthLabel(mesRelatorio, true)}.</div> : (
             <div className="vivo-table-wrap vivo-card">
               <table className="vivo-table vivo-table-compact">
-                <thead><tr><th className="num">Data</th><th className="mono">Pedido</th><th>Cliente</th><th>Bairro / cidade</th><th className="num">Dist. da base</th><th className="num">Custo da entrega</th><th className="num">Valor do pedido</th><th className="num">Frete %</th></tr></thead>
+                <thead><tr><th className="num">Data</th><th className="mono">Pedido</th><th>Cliente</th><th>Bairro / cidade</th><th>Tipo</th><th className="num">Dist. da base</th><th className="num">Custo da entrega</th><th className="num">Valor do pedido</th><th className="num">Frete %</th></tr></thead>
                 <tbody>
                   {entregasMes.map((p) => (
-                    <tr key={p.rotaId + "-" + p.pedido}>
+                    <tr key={p.chave}>
                       <td className="num">{fmtDataIso(p.data)}</td>
                       <td className="mono">{p.pedido}</td>
-                      <td>{p.cliente}</td>
-                      <td>{[p.bairro, p.cidade].filter(Boolean).join(" / ") || "—"}</td>
+                      <td style={{ whiteSpace: "normal", minWidth: 140 }}>{p.cliente}</td>
+                      <td style={{ whiteSpace: "normal" }}>{[p.bairro, p.cidade].filter(Boolean).join(" / ") || "—"}</td>
+                      <td>{p.tipo}</td>
                       <td className="num">{p.distBase != null ? fmtKm(p.distBase) : "—"}</td>
-                      <td className="num">{fmtCurrency(p.custo || 0)}</td>
+                      <td className="num">{p.semValor ? <span className="vivo-badge vivo-badge-warn">sem valor</span> : fmtCurrency(p.custo || 0)}</td>
                       <td className="num">{p.valorPedido != null ? fmtCurrency(p.valorPedido) : "—"}</td>
-                      <td className="num">{pct(p.custo || 0, p.valorPedido || 0)}</td>
+                      <td className="num">{p.fob || p.grupo === "retira" || p.semValor ? "—" : pct(p.custo || 0, p.valorPedido || 0)}</td>
                     </tr>
                   ))}
-                  <tr><td colSpan={5} style={{ textAlign: "right" }}><strong>Total</strong></td><td className="num"><strong>{fmtCurrency(somaCusto)}</strong></td><td className="num"><strong>{fmtCurrency(somaValor)}</strong></td><td className="num"><strong>{pct(somaCusto, somaValor)}</strong></td></tr>
+                  <tr><td colSpan={6} style={{ textAlign: "right" }}><strong>Total pago pela Natueu</strong></td><td className="num"><strong>{fmtCurrency(somaCusto)}</strong></td><td className="num"><strong>{fmtCurrency(somaValor)}</strong></td><td className="num"><strong>{pct(somaCusto, somaValor)}</strong></td></tr>
                 </tbody>
               </table>
             </div>

@@ -305,7 +305,19 @@ async function mapa(req, body) {
   return { mapa: await imagemMapa(b, ps, body.polyline.slice(0, 12000)) };
 }
 
-const ACOES = { montar, mapa };
+// Bairro, cidade e CEP de pedidos lidos antes desses campos existirem na lista
+async function enderecos(req, body) {
+  const nums = [...new Set((Array.isArray(body.pedidos) ? body.pedidos : []).map(Number).filter((n) => Number.isInteger(n) && n > 0))].slice(0, 20);
+  const lista = await emLotes(nums, 5, async (n) => {
+    try {
+      const pg = boletos.resumoPedido(await boletos.buscarPedido(n)).pagador;
+      return { pedido: n, bairro: pg.bairro, cidade: pg.cidade, uf: pg.uf, cep: pg.cep };
+    } catch (e) { return null; }
+  });
+  return { enderecos: lista.filter(Boolean) };
+}
+
+const ACOES = { montar, mapa, enderecos };
 
 async function handler(req, res) {
   if (!allowOrigin(req, res)) return;
