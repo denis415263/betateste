@@ -40,4 +40,40 @@ const espera = (ms) => new Promise((r) => setTimeout(r, ms));
 // Descrições do Aton às vezes vêm com entidades HTML (&amp; etc.)
 const textoLimpo = (v) => String(v || "").replace(/&amp;/g, "&").replace(/&quot;/g, "\"").replace(/&#39;|&apos;/g, "'").replace(/&lt;/g, "<").replace(/&gt;/g, ">").trim();
 
-module.exports = { aton, textoLimpo, espera };
+// "DD/MM/AAAA[ hh:mm]" ou "AAAA-MM-DD..." → "AAAA-MM-DD" (o Aton usa 30/12/1899 para "sem data")
+function dataIso(v) {
+  const s = String(v || "").trim();
+  let m = /^(\d{2})\/(\d{2})\/(\d{4})/.exec(s);
+  if (m) return m[3] === "1899" ? null : `${m[3]}-${m[2]}-${m[1]}`;
+  m = /^(\d{4})-(\d{2})-(\d{2})/.exec(s);
+  if (m) return m[1] === "1899" ? null : `${m[1]}-${m[2]}-${m[3]}`;
+  return null;
+}
+
+// Valor total da nota (vNF) a partir do XML, quando houver
+function totalNota(xml) {
+  const m = /<ICMSTot>[\s\S]*?<vNF>([\d.]+)<\/vNF>/.exec(String(xml || ""));
+  return m ? Number(m[1]) : null;
+}
+
+const ehMercos = (p) => /MERCOS/i.test((p && p.origem_nome) || "");
+
+// Resumo de um pedido do Mercos para a lista de boletos pendentes (sem o XML)
+function resumoMercos(p) {
+  const nf = p.nota_fiscal || {};
+  const emissao = dataIso(nf.emissao || nf.data_emissao);
+  const d = p.destinatario || {};
+  const vnf = totalNota(nf.xml);
+  return {
+    pedido: Number(p.pedido),
+    data: dataIso(p.data_pedido),
+    mercos: textoLimpo(p.pedido_origem_mktp),
+    cliente: textoLimpo(d.nome || d.razao_social),
+    nota: emissao && nf.numero ? String(Number(String(nf.numero).replace(/\D/g, "")) || nf.numero) : null,
+    emissao,
+    total: vnf != null ? vnf : Number(p.total_pedido) || 0,
+    status: textoLimpo(p.status),
+  };
+}
+
+module.exports = { aton, textoLimpo, espera, dataIso, totalNota, ehMercos, resumoMercos };

@@ -13,6 +13,7 @@ const K_HISTORY = "vivo:history";
 const K_SETTINGS = "vivo:settings";
 const K_ORDERS = "vivo:orders";
 const K_ATON = "vivo:aton"; // cadastro, estoque por armazém e vendas por dia lidos do Aton ERP
+const K_MERCOS = "vivo:mercos"; // pedidos do Mercos (para a lista de boletos pendentes)
 
 function normalizeHeader(h) {
   return String(h || "")
@@ -1238,14 +1239,18 @@ async function atonSincronizar(inicial, onProgress, salvar) {
   for (const [i, d] of buscar.entries()) {
     onProgress({ etapa: "Vendas", feito: i, total: buscar.length, detalhe: d.br });
     const porSku = {};
+    const mercos = [];
     let pagina = 1;
     while (pagina) {
       const r = await atonCall("pedidos", { dia: d.br, pagina, paginas: 4 });
       for (const [sku, q] of Object.entries(r.porSku)) porSku[sku] = (porSku[sku] || 0) + q;
+      if (r.mercos) mercos.push(...r.mercos);
       pagina = r.proxima;
     }
     st.vendasDia = { ...st.vendasDia, [d.key]: porSku };
     await salvar(st);
+    // Pedidos do Mercos do dia, para a lista de boletos pendentes (falha aqui não para a sincronização)
+    try { await mercosMesclar(mercos, [d.key]); } catch (e) { console.error("mercos", e); }
   }
   const naJanela = new Set(janela.map((d) => d.key));
   st.vendasDia = Object.fromEntries(Object.entries(st.vendasDia).filter(([k]) => naJanela.has(k)));
@@ -3082,6 +3087,198 @@ function baixarPdf(base64, nome) {
   setTimeout(() => URL.revokeObjectURL(url), 30000);
 }
 
+// ----- Pedidos do Mercos sem boleto -----
+// Os pedidos do Mercos chegam junto com a leitura de vendas do Aton (sincronização de 6 em 6 h) e
+// também quando a tela de Boletos é aberta (pedidos de hoje e de ontem). Ficam em vivo:mercos.
+const MERCOS_JANELA_DIAS = 30;      // pedidos mais antigos que isso saem da lista
+const MERCOS_GUARDA_DIAS = 45;      // e são apagados depois disso
+const MERCOS_RELEITURA_MS = 10 * 60000; // ao abrir a tela, relê hoje/ontem se a última leitura tem mais de 10 min
+const MERCOS_PRIMEIRA_DIAS = 7;     // primeira vez: lê os últimos 7 dias
+
+function mercosVazio() { return { pedidos: {}, descartados: {}, lidoEm: {} }; }
+
+// Junta pedidos novos ao que está salvo (lendo antes, para não apagar o que outra aba gravou).
+// Uma mesclagem por vez: a sincronização e a tela de Boletos podem gravar ao mesmo tempo.
+let _mercosFila = Promise.resolve();
+function mercosMesclar(novos, diasLidos = [], mudar = null) {
+  const vez = _mercosFila.then(() => mercosMesclarAgora(novos, diasLidos, mudar));
+  _mercosFila = vez.catch(() => {});
+  return vez;
+}
+async function mercosMesclarAgora(novos, diasLidos, mudar) {
+  const st = { ...mercosVazio(), ...((await storageGet(K_MERCOS, null)) || {}) };
+  const pedidos = { ...st.pedidos };
+  for (const p of novos) {
+    const ant = pedidos[p.pedido];
+    pedidos[p.pedido] = ant && ant.nota && !p.nota ? { ...p, nota: ant.nota, emissao: ant.emissao } : { ...(ant || {}), ...p };
+  }
+  const limite = dayKey(Date.now() - MERCOS_GUARDA_DIAS * 86400000);
+  for (const [k, p] of Object.entries(pedidos)) if (p.data && p.data < limite) delete pedidos[k];
+  const lidoEm = { ...st.lidoEm };
+  for (const d of diasLidos) lidoEm[d] = Date.now();
+  for (const d of Object.keys(lidoEm)) if (d < limite) delete lidoEm[d];
+  let next = { ...st, pedidos, lidoEm };
+  if (mudar) next = mudar(next);
+  await storageSet(K_MERCOS, next);
+  return next;
+}
+
+// Lê do Aton os pedidos de alguns dias (todas as páginas) e devolve só os do Mercos.
+// Até 3 chamadas ao mesmo tempo: a 1ª página de cada dia diz quantas páginas faltam.
+const MERCOS_PARALELO = 3;
+async function mercosLerDias(dias, onProgress) {
+  const achados = [];
+  const fila = dias.map((d) => ({ d, pagina: 1 }));
+  let feitas = 0, previstas = dias.length, emAndamento = 0;
+  await new Promise((resolve, reject) => {
+    let falhou = false;
+    const proxima = () => {
+      if (falhou) return;
+      if (!fila.length && emAndamento === 0) return resolve();
+      while (fila.length && emAndamento < MERCOS_PARALELO) {
+        const t = fila.shift();
+        emAndamento++;
+        atonCall("pedidos", { dia: t.d.br, pagina: t.pagina, paginas: 4 })
+          .then((r) => {
+            achados.push(...(r.mercos || []));
+            if (t.pagina === 1) {
+              const paginas = Math.ceil((r.total || 0) / 50);
+              for (let p = 5; p <= paginas; p += 4) { fila.push({ d: t.d, pagina: p }); previstas++; }
+            }
+            feitas++;
+            onProgress(feitas / previstas);
+            emAndamento--;
+            proxima();
+          })
+          .catch((e) => { falhou = true; reject(e); });
+      }
+    };
+    proxima();
+  });
+  return achados;
+}
+
+function PendentesMercos({ onGerar, atualizarSinal }) {
+  const [st, setSt] = useState(null);
+  const [checagem, setChecagem] = useState(null); // { boletosInter, pedidosVivora, em }
+  const [lendo, setLendo] = useState(null);       // texto de progresso
+  const [erro, setErro] = useState(null);
+  const [verDescartados, setVerDescartados] = useState(false);
+  const rodando = React.useRef(false);
+
+  // Pergunta ao servidor quem já tem boleto e atualiza os pedidos que estavam sem nota
+  const checar = useCallback(async (base) => {
+    const limite = dayKey(Date.now() - MERCOS_JANELA_DIAS * 86400000);
+    const semNota = Object.values(base.pedidos)
+      .filter((p) => !p.nota && p.data >= limite && !/CANCEL/i.test(p.status || "") && !base.descartados[p.pedido])
+      .map((p) => p.pedido);
+    const j = await boletosCall("pendentes", { semNota });
+    let atual = base;
+    if (j.atualizados.length) { atual = await mercosMesclar(j.atualizados); setSt(atual); }
+    setChecagem({ boletosInter: j.boletosInter, pedidosVivora: new Set(j.pedidosVivora), em: Date.now() });
+    return atual;
+  }, []);
+
+  const atualizar = useCallback(async (forcar) => {
+    if (rodando.current) return;
+    rodando.current = true;
+    setErro(null);
+    try {
+      let base = { ...mercosVazio(), ...((await storageGet(K_MERCOS, null)) || {}) };
+      setSt(base);
+      const hoje = new Date();
+      const dia = (n) => { const d = new Date(hoje.getFullYear(), hoje.getMonth(), hoje.getDate() - n); return { key: dayKey(d), br: atonDiaBr(d) }; };
+      const primeira = Object.keys(base.lidoEm).length === 0;
+      const dias = (primeira ? Array.from({ length: MERCOS_PRIMEIRA_DIAS + 1 }, (_, i) => dia(i)) : [dia(1), dia(0)])
+        .filter((d) => forcar || primeira || !base.lidoEm[d.key] || Date.now() - base.lidoEm[d.key] > MERCOS_RELEITURA_MS);
+      if (dias.length) {
+        const rotulo = dias.length === 1 ? (dias[0].key === dayKey(hoje) ? "hoje" : "ontem") : dias.length === 2 ? "ontem e hoje" : `últimos ${dias.length} dias`;
+        setLendo(`Lendo pedidos do Aton (${rotulo})… 0%`);
+        const achados = await mercosLerDias(dias, (f) => setLendo(`Lendo pedidos do Aton (${rotulo})… ${Math.round(f * 100)}%`));
+        base = await mercosMesclar(achados, dias.map((d) => d.key));
+        setSt(base);
+      }
+      setLendo("Conferindo boletos no Inter…");
+      await checar(base);
+    } catch (e) {
+      setErro(String(e.message || e));
+    } finally {
+      setLendo(null);
+      rodando.current = false;
+    }
+  }, [checar]);
+
+  useEffect(() => { atualizar(false); }, [atualizar]);
+  // depois de emitir um boleto, só reconfere (sem reler o Aton)
+  useEffect(() => { if (atualizarSinal && st) checar(st).catch((e) => setErro(String(e.message || e))); }, [atualizarSinal]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const descartar = async (p, voltar = false) => {
+    if (!voltar && !window.confirm(`O pedido ${p.pedido} (${p.cliente}) não gera boleto (cartão, Pix ou outro)?\n\nEle sai da lista de pendentes.`)) return;
+    try {
+      const next = await mercosMesclar([], [], (s) => {
+        const descartados = { ...s.descartados };
+        if (voltar) delete descartados[p.pedido]; else descartados[p.pedido] = Date.now();
+        return { ...s, descartados };
+      });
+      setSt(next);
+    } catch (e) { window.alert("Não foi possível salvar: " + e.message); }
+  };
+
+  const limite = dayKey(Date.now() - MERCOS_JANELA_DIAS * 86400000);
+  const todos = st ? Object.values(st.pedidos).filter((p) => p.data >= limite && !/CANCEL/i.test(p.status || "")) : [];
+  const temBoleto = (p) => checagem && ((p.nota && checagem.boletosInter[p.nota]) || checagem.pedidosVivora.has(p.pedido));
+  const pend = checagem ? todos.filter((p) => !temBoleto(p) && !st.descartados[p.pedido]) : [];
+  const descartados = st ? todos.filter((p) => st.descartados[p.pedido] && !temBoleto(p)) : [];
+  const comBoleto = checagem ? todos.filter(temBoleto).length : 0;
+  const lista = (verDescartados ? descartados : pend).sort((a, b) => (b.data || "").localeCompare(a.data || "") || b.pedido - a.pedido);
+  const ultima = st && Object.values(st.lidoEm).length ? Math.max(...Object.values(st.lidoEm)) : null;
+
+  return (
+    <div className="vivo-card" style={{ padding: 18, marginBottom: 20 }}>
+      <div style={{ display: "flex", gap: 12, alignItems: "baseline", flexWrap: "wrap", marginBottom: 10 }}>
+        <div className="vivo-capital-chart-label">{verDescartados ? "Pedidos Mercos marcados como “não gera boleto”" : "Pedidos Mercos sem boleto"}</div>
+        {checagem && !verDescartados && <span className="vivo-mc-note" style={{ margin: 0 }}>{pend.length} pendente{pend.length === 1 ? "" : "s"} · {comBoleto} já com boleto · últimos {MERCOS_JANELA_DIAS} dias</span>}
+        <span style={{ flex: 1 }} />
+        {lendo ? <span className="vivo-mc-note" style={{ margin: 0 }}>{lendo}</span> : (
+          <span className="vivo-mc-note" style={{ margin: 0 }}>
+            {ultima && <>Lido às {new Date(ultima).toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" })} · </>}
+            <a href="#" onClick={(e) => { e.preventDefault(); atualizar(true); }}>atualizar agora</a>
+            {(descartados.length > 0 || verDescartados) && <> · <a href="#" onClick={(e) => { e.preventDefault(); setVerDescartados(!verDescartados); }}>{verDescartados ? "voltar aos pendentes" : `não geram boleto (${descartados.length})`}</a></>}
+          </span>
+        )}
+      </div>
+      {erro && <div className="vivo-mc-note vivo-mc-error">Não foi possível atualizar a lista: {erro}</div>}
+      {!checagem && !erro && <div className="vivo-mc-note">Carregando pedidos do Mercos…</div>}
+      {checagem && lista.length === 0 && <div className="vivo-mc-note">{verDescartados ? "Nenhum pedido marcado." : "Nenhum pedido do Mercos sem boleto. ✅"}</div>}
+      {checagem && lista.length > 0 && (
+        <table className="vivo-table vivo-table-compact">
+          <thead><tr><th className="num">Data</th><th className="mono">Pedido</th><th>Mercos</th><th>Cliente</th><th>Nota</th><th className="num">Valor</th><th></th></tr></thead>
+          <tbody>
+            {lista.map((p) => (
+              <tr key={p.pedido}>
+                <td className="num">{fmtDataIso(p.data)}</td>
+                <td className="mono">{p.pedido}</td>
+                <td>{p.mercos ? `nº ${p.mercos}` : "—"}</td>
+                <td>{p.cliente}</td>
+                <td>{p.nota ? `${p.nota} · ${fmtDataIso(p.emissao)}` : <span className="vivo-badge vivo-badge-flat">aguardando nota</span>}</td>
+                <td className="num">{fmtCurrency(p.total)}</td>
+                <td style={{ whiteSpace: "nowrap" }}>
+                  {verDescartados ? (
+                    <button className="vivo-btn vivo-btn-ghost" style={{ padding: "2px 8px", fontSize: 11 }} onClick={() => descartar(p, true)}>Voltar para pendentes</button>
+                  ) : (<>
+                    <button className="vivo-btn vivo-btn-primary" style={{ padding: "2px 10px", fontSize: 11 }} disabled={!p.nota} title={p.nota ? "" : "O pedido ainda não tem nota fiscal"} onClick={() => onGerar(p.pedido)}>Gerar boleto</button>
+                    <button className="vivo-btn vivo-btn-ghost" style={{ padding: "2px 8px", fontSize: 11, marginLeft: 4 }} onClick={() => descartar(p)}>Não gera boleto</button>
+                  </>)}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
+    </div>
+  );
+}
+
 function BoletosTab() {
   const [numero, setNumero] = useState("");
   const [buscando, setBuscando] = useState(false);
@@ -3103,9 +3300,12 @@ function BoletosTab() {
   }, []);
   useEffect(() => { carregarLista(); }, [carregarLista]);
 
-  const buscar = async (e) => {
+  const [sinalPendentes, setSinalPendentes] = useState(0);
+  const buscaRef = React.useRef(null);
+
+  const buscar = async (e, direto) => {
     if (e) e.preventDefault();
-    const n = numero.replace(/\D/g, "");
+    const n = String(direto || numero).replace(/\D/g, "");
     if (!n) return;
     setBuscando(true); setErro(null); setPedido(null); setCondicao(""); setSimulacao(null); setResultado(null);
     let p = null;
@@ -3135,7 +3335,7 @@ function BoletosTab() {
       const j = await boletosCall("emitir", { pedido: pedido.pedido, condicao, esperado: ps.map((p) => ({ valor: p.valor, vencimento: p.vencimento })) });
       setResultado(j.resultado);
     } catch (err) { setErro(err.message); }
-    finally { setEmitindo(false); carregarLista(); }
+    finally { setEmitindo(false); carregarLista(); setSinalPendentes((x) => x + 1); }
   };
 
   const pdf = async (b) => {
@@ -3149,7 +3349,7 @@ function BoletosTab() {
     const motivo = window.prompt(`Cancelar o boleto ${b.seu_numero} (${fmtCurrency(Number(b.valor))}, ${b.pagador_nome}) no Inter?\n\nMotivo:`, "Cancelado pelo Vívora");
     if (motivo === null) return;
     setAcaoLinha(b.id);
-    try { await boletosCall("cancelar", { id: b.id, motivo }); carregarLista(); }
+    try { await boletosCall("cancelar", { id: b.id, motivo }); carregarLista(); setSinalPendentes((x) => x + 1); }
     catch (err) { window.alert("Não foi possível cancelar: " + err.message); }
     finally { setAcaoLinha(null); }
   };
@@ -3165,7 +3365,16 @@ function BoletosTab() {
         <p>Emite boletos no Banco Inter para pedidos do Aton vindos do Mercos (vendas a prazo). Se a nota trouxer as duplicatas, os boletos seguem a nota; senão, vencimento = emissão da nota + dias da condição. Cartão e Pix não geram boleto.</p>
       </header>
 
-      <div className="vivo-card" style={{ padding: 18, marginBottom: 20 }}>
+      <PendentesMercos
+        atualizarSinal={sinalPendentes}
+        onGerar={(n) => {
+          setNumero(String(n));
+          buscar(null, n);
+          if (buscaRef.current) buscaRef.current.scrollIntoView({ behavior: "smooth", block: "start" });
+        }}
+      />
+
+      <div className="vivo-card" style={{ padding: 18, marginBottom: 20 }} ref={buscaRef}>
         <form onSubmit={buscar} style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
           <div className="vivo-search" style={{ minWidth: 260 }}>
             <Search size={15} />

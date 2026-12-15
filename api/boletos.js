@@ -19,7 +19,7 @@
 
 const { allowOrigin, sendJson } = require("./_google");
 const { requireUser, SUPABASE_URL, SUPABASE_ANON_KEY } = require("./_auth");
-const { aton, textoLimpo } = require("./_aton");
+const { aton, textoLimpo, dataIso, totalNota, ehMercos, resumoMercos } = require("./_aton");
 const inter = require("./_inter");
 
 // Condições a prazo (dias de cada parcela). Cartão e Pix não geram boleto.
@@ -45,15 +45,6 @@ const centavos = (v) => Math.round(Number(v) * 100);
 
 function hojeSP() {
   return new Date().toLocaleDateString("sv-SE", { timeZone: "America/Sao_Paulo" }); // AAAA-MM-DD
-}
-// "DD/MM/AAAA[ hh:mm]" ou "AAAA-MM-DD..." → "AAAA-MM-DD"
-function dataIso(v) {
-  const s = String(v || "").trim();
-  let m = /^(\d{2})\/(\d{2})\/(\d{4})/.exec(s);
-  if (m) return `${m[3]}-${m[2]}-${m[1]}`;
-  m = /^(\d{4})-(\d{2})-(\d{2})/.exec(s);
-  if (m) return `${m[1]}-${m[2]}-${m[3]}`;
-  return null;
 }
 function somaDias(iso, dias) {
   const d = new Date(iso + "T12:00:00Z");
@@ -146,11 +137,6 @@ async function buscarPedido(numero) {
   return p;
 }
 
-// Valor total da nota (vNF) a partir do XML, quando houver
-function totalNota(xml) {
-  const m = /<ICMSTot>[\s\S]*?<vNF>([\d.]+)<\/vNF>/.exec(String(xml || ""));
-  return m ? Number(m[1]) : null;
-}
 
 function resumoPedido(p) {
   const d = p.destinatario || {};
@@ -165,7 +151,7 @@ function resumoPedido(p) {
     status: textoLimpo(p.status),
     posicao: textoLimpo(p.posicao),
     dataPedido: dataIso(p.data_pedido),
-    mercos: /MERCOS/i.test(p.origem_nome || ""),
+    mercos: ehMercos(p),
     totalPedido,
     totalNota: totalNf,
     total: totalNf != null ? totalNf : totalPedido, // o boleto cobra a nota
@@ -386,7 +372,30 @@ async function cancelar(req, body) {
   return { ok: true };
 }
 
-const ACOES = { pedido, parcelas, emitir, listar, pdf, cancelar };
+// Lista de pendentes: o navegador guarda os pedidos do Mercos (lidos junto com as vendas do Aton)
+// e pergunta aqui: (1) os que ainda estavam sem nota já foram faturados? (2) quais notas já têm
+// boleto no Inter (inclusive manual) ou no Vívora?
+async function pendentes(req, body) {
+  const semNota = (Array.isArray(body.semNota) ? body.semNota : []).map(Number).filter((n) => Number.isInteger(n) && n > 0).slice(0, 30);
+  const atualizados = [];
+  for (let i = 0; i < semNota.length; i += 3) {
+    const lote = await Promise.all(semNota.slice(i, i + 3).map((n) => buscarPedido(n).then((p) => resumoMercos(p)).catch(() => null)));
+    atualizados.push(...lote.filter(Boolean));
+  }
+  const hoje = hojeSP();
+  const cobrancas = await inter.listarCobrancas(somaDias(hoje, -60), hoje);
+  const boletosInter = {}; // nota → situações dos boletos não cancelados
+  for (const c of cobrancas) {
+    if (!SITUACOES_ATIVAS.has(c.situacao)) continue;
+    const nota = c.seuNumero.split(".")[0];
+    (boletosInter[nota] || (boletosInter[nota] = [])).push(c.situacao);
+  }
+  const rows = await sb(req, "GET", `vivo_boletos?select=pedido,status&criado_em=gte.${somaDias(hoje, -90)}`);
+  const pedidosVivora = [...new Set(rows.filter((x) => x.status === "emitido" || x.status === "emitindo").map((x) => x.pedido))];
+  return { atualizados, boletosInter, pedidosVivora };
+}
+
+const ACOES = { pedido, parcelas, emitir, listar, pdf, cancelar, pendentes };
 
 async function handler(req, res) {
   if (!allowOrigin(req, res)) return;

@@ -13,7 +13,7 @@
 
 const { allowOrigin, sendJson } = require("./_google");
 const { requireUser } = require("./_auth");
-const { aton, textoLimpo } = require("./_aton");
+const { aton, textoLimpo, ehMercos, resumoMercos } = require("./_aton");
 
 const ARMAZENS = [1, 2, 3, 4, 11];
 const STATUS_FORA = "CANCELADO NO MARKETPLACE";
@@ -88,6 +88,7 @@ async function pedidos(body, token) {
   const pagina = inteiro(body.pagina, 1, 100000, 1);
   const paginas = inteiro(body.paginas, 1, 6, 4);
   const porSku = {};
+  const mercos = []; // pedidos do Mercos, para a lista de boletos pendentes
   let total = 0, n = 0, fora = 0, p = pagina;
   for (; p < pagina + paginas; p++) {
     const j = await aton("/pedidosvenda/consulta", { tipo_data: "data_pedido", data_inicial: body.dia, data_final: body.dia, posicao: "EMITIDO", offset: p, limit: LIMIT }, token);
@@ -96,6 +97,7 @@ async function pedidos(body, token) {
     if (!lista.length) { p = Infinity; break; }
     total = r.total;
     for (const ped of lista) {
+      if (ehMercos(ped)) mercos.push(resumoMercos(ped));
       if (String(ped.status || "").toUpperCase() === STATUS_FORA) { fora++; continue; }
       n++;
       for (const it of ped.itens || []) {
@@ -105,7 +107,7 @@ async function pedidos(body, token) {
     }
     if (p * LIMIT >= total) { p = Infinity; break; }
   }
-  return { total, pedidos: n, cancelados: fora, porSku, proxima: Number.isFinite(p) ? p : null };
+  return { total, pedidos: n, cancelados: fora, porSku, mercos, proxima: Number.isFinite(p) ? p : null };
 }
 
 const ACOES = { produtos, estoque, estoqueAlterado, pedidos };
