@@ -5,7 +5,7 @@ import * as XLSX from "xlsx";
 import {
   Upload, Package, ShoppingCart, Search,
   ChevronDown, ChevronRight, AlertTriangle, CheckCircle2,
-  Settings, FileSpreadsheet, History, Trash2, Box, TrendingUp, TrendingDown, Minus, BarChart3, ExternalLink, Landmark
+  Settings, FileSpreadsheet, History, Trash2, Box, TrendingUp, TrendingDown, Minus, BarChart3, ExternalLink, Landmark, Truck
 } from "lucide-react";
 
 const K_PRODUCTS = "vivo:products";
@@ -14,6 +14,7 @@ const K_SETTINGS = "vivo:settings";
 const K_ORDERS = "vivo:orders";
 const K_ATON = "vivo:aton"; // cadastro, estoque por armazém e vendas por dia lidos do Aton ERP
 const K_MERCOS = "vivo:mercos"; // pedidos do Mercos (para a lista de boletos pendentes)
+const K_ROTAS = "vivo:rotas"; // rotas de entrega própria: base, valor do km, tipo de entrega por pedido e rotas salvas
 
 function normalizeHeader(h) {
   return String(h || "")
@@ -997,6 +998,7 @@ export default function App() {
         )}
         {mainTab === "indicadores" && subTab === "reembolso-lv" && <ReembolsoLvTab />}
         {mainTab === "financeiro" && subTab === "boletos" && <BoletosTab />}
+        {mainTab === "logistica" && subTab === "rotas" && <RotasTab />}
       </main>
     </div>
   );
@@ -1060,6 +1062,14 @@ const NAV_STRUCTURE = [
     icon: Landmark,
     subItems: [
       { id: "boletos", label: "Boletos" },
+    ],
+  },
+  {
+    id: "logistica",
+    label: "Logística",
+    icon: Truck,
+    subItems: [
+      { id: "rotas", label: "Rotas" },
     ],
   },
 ];
@@ -3158,6 +3168,34 @@ async function mercosLerDias(dias, onProgress) {
   return achados;
 }
 
+// Lê os pedidos novos do Mercos (ontem/hoje; na primeira vez, 7 dias) e devolve a lista salva atualizada.
+// Usado pela lista de boletos pendentes e pela tela de Rotas.
+async function mercosAtualizar(forcar, setLendo, setSt) {
+  let base = { ...mercosVazio(), ...((await storageGet(K_MERCOS, null)) || {}) };
+  setSt(base);
+  const hoje = new Date();
+  const dia = (n) => { const d = new Date(hoje.getFullYear(), hoje.getMonth(), hoje.getDate() - n); return { key: dayKey(d), br: atonDiaBr(d) }; };
+  const primeira = Object.keys(base.lidoEm).length === 0;
+  const inicioHoje = new Date(hoje.getFullYear(), hoje.getMonth(), hoje.getDate()).getTime();
+  const ontem = dia(1), hojeD = dia(0);
+  const dias = primeira
+    ? Array.from({ length: MERCOS_PRIMEIRA_DIAS + 1 }, (_, i) => dia(i))
+    : [
+        // ontem: só se ainda não foi lido depois da meia-noite (aí já está completo)
+        ...(!base.lidoEm[ontem.key] || base.lidoEm[ontem.key] < inicioHoje ? [ontem] : []),
+        // hoje: ao clicar em "atualizar agora" ou se a última leitura tem mais de 10 min
+        ...(forcar || !base.lidoEm[hojeD.key] || Date.now() - base.lidoEm[hojeD.key] > MERCOS_RELEITURA_MS ? [hojeD] : []),
+      ];
+  if (dias.length) {
+    const rotulo = dias.length === 1 ? (dias[0].key === dayKey(hoje) ? "hoje" : "ontem") : dias.length === 2 ? "ontem e hoje" : `últimos ${dias.length} dias`;
+    setLendo(`Lendo pedidos do Aton (${rotulo})… 0%`);
+    const achados = await mercosLerDias(dias, (f) => setLendo(`Lendo pedidos do Aton (${rotulo})… ${Math.round(f * 100)}%`));
+    base = await mercosMesclar(achados, dias.map((d) => d.key));
+    setSt(base);
+  }
+  return base;
+}
+
 function PendentesMercos({ onGerar, atualizarSinal }) {
   const [st, setSt] = useState(null);
   const [checagem, setChecagem] = useState(null); // { boletosInter, pedidosVivora, em }
@@ -3184,28 +3222,7 @@ function PendentesMercos({ onGerar, atualizarSinal }) {
     rodando.current = true;
     setErro(null);
     try {
-      let base = { ...mercosVazio(), ...((await storageGet(K_MERCOS, null)) || {}) };
-      setSt(base);
-      const hoje = new Date();
-      const dia = (n) => { const d = new Date(hoje.getFullYear(), hoje.getMonth(), hoje.getDate() - n); return { key: dayKey(d), br: atonDiaBr(d) }; };
-      const primeira = Object.keys(base.lidoEm).length === 0;
-      const inicioHoje = new Date(hoje.getFullYear(), hoje.getMonth(), hoje.getDate()).getTime();
-      const ontem = dia(1), hojeD = dia(0);
-      const dias = primeira
-        ? Array.from({ length: MERCOS_PRIMEIRA_DIAS + 1 }, (_, i) => dia(i))
-        : [
-            // ontem: só se ainda não foi lido depois da meia-noite (aí já está completo)
-            ...(!base.lidoEm[ontem.key] || base.lidoEm[ontem.key] < inicioHoje ? [ontem] : []),
-            // hoje: ao clicar em "atualizar agora" ou se a última leitura tem mais de 10 min
-            ...(forcar || !base.lidoEm[hojeD.key] || Date.now() - base.lidoEm[hojeD.key] > MERCOS_RELEITURA_MS ? [hojeD] : []),
-          ];
-      if (dias.length) {
-        const rotulo = dias.length === 1 ? (dias[0].key === dayKey(hoje) ? "hoje" : "ontem") : dias.length === 2 ? "ontem e hoje" : `últimos ${dias.length} dias`;
-        setLendo(`Lendo pedidos do Aton (${rotulo})… 0%`);
-        const achados = await mercosLerDias(dias, (f) => setLendo(`Lendo pedidos do Aton (${rotulo})… ${Math.round(f * 100)}%`));
-        base = await mercosMesclar(achados, dias.map((d) => d.key));
-        setSt(base);
-      }
+      const base = await mercosAtualizar(forcar, setLendo, setSt);
       setLendo("Conferindo boletos no Inter…");
       await checar(base);
     } catch (e) {
@@ -3509,6 +3526,419 @@ function BoletosTab() {
               ))}
             </tbody>
           </table>
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ===== Rotas de entrega própria (pedidos do Mercos) =====
+// O servidor (/api/rotas) busca os endereços nas notas, escolhe a ordem de MENOS KM saindo da base
+// e voltando, e devolve o trajeto e o mapa. Aqui ficam a seleção, o resultado para imprimir
+// (comprovante para pagar o motorista por km) e as rotas salvas (vivo:rotas).
+const ROTAS_BASE_PADRAO = "Rua Divino das Laranjeiras, 61, São Paulo - SP, 04154-050";
+const ROTAS_VALOR_KM_PADRAO = 2;
+const ROTAS_MAX_PARADAS = 24;
+const ROTAS_LINK_PARADAS = 9; // paradas por link do Google Maps (o celular não aceita muitas)
+const TIPOS_ENTREGA = [
+  { value: "", label: "Entrega própria" },
+  { value: "transportadora", label: "Transportadora" },
+  { value: "retira", label: "Cliente retira" },
+  { value: "entregue", label: "Já entregue" },
+];
+
+function rotasVazio() { return { config: { base: ROTAS_BASE_PADRAO, valorKm: ROTAS_VALOR_KM_PADRAO }, tipos: {}, rotas: [] }; }
+
+// Lê, muda e grava vivo:rotas — uma alteração por vez
+let _rotasFila = Promise.resolve();
+function rotasMudar(fn) {
+  const vez = _rotasFila.then(async () => {
+    const st = { ...rotasVazio(), ...((await storageGet(K_ROTAS, null)) || {}) };
+    const next = fn(st);
+    await storageSet(K_ROTAS, next);
+    return next;
+  });
+  _rotasFila = vez.catch(() => {});
+  return vez;
+}
+
+async function rotasCall(acao, params = {}) {
+  const r = await apiFetch("/api/rotas", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ acao, ...params }) });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(j.error || `Erro ${r.status}`);
+  return j;
+}
+
+const fmtKm = (m) => `${(m / 1000).toLocaleString("pt-BR", { minimumFractionDigits: 1, maximumFractionDigits: 1 })} km`;
+const fmtDuracao = (s) => { const h = Math.floor(s / 3600), m = Math.round((s % 3600) / 60); return h ? `${h}h${String(m).padStart(2, "0")}` : `${m} min`; };
+const grandeSP = (p) => !p.cep || p.cep.startsWith("0"); // CEPs 01000-000 a 09999-999 = capital e Grande SP
+
+// Links do Google Maps com a rota na ordem calculada (divididos em partes de até 9 paradas)
+function linksGoogleMaps(rota) {
+  const pts = [rota.base, ...rota.paradas, rota.base].map((p) => `${p.lat},${p.lng}`);
+  const links = [];
+  for (let i = 0; i < pts.length - 1; i += ROTAS_LINK_PARADAS + 1) {
+    const trecho = pts.slice(i, i + ROTAS_LINK_PARADAS + 2);
+    const q = new URLSearchParams({ api: "1", origin: trecho[0], destination: trecho[trecho.length - 1], travelmode: "driving" });
+    if (trecho.length > 2) q.set("waypoints", trecho.slice(1, -1).join("|"));
+    links.push(`https://www.google.com/maps/dir/?${q}`);
+  }
+  return links;
+}
+
+// Custo de cada entrega: custo da rota dividido na proporção da distância base ↔ cliente.
+// Em centavos, com as sobras distribuídas para a soma bater exatamente com o total.
+function ratearCusto(total, paradas) {
+  const totalC = Math.round(total * 100);
+  const pesos = paradas.map((p) => Math.max(0, p.distBase || 0));
+  const soma = pesos.reduce((x, y) => x + y, 0);
+  const brutos = paradas.map((_, i) => (soma > 0 ? (totalC * pesos[i]) / soma : totalC / paradas.length));
+  const base = brutos.map(Math.floor);
+  let falta = totalC - base.reduce((x, y) => x + y, 0);
+  const ordem = brutos.map((v, i) => [v - Math.floor(v), i]).sort((x, y) => y[0] - x[0]);
+  for (let k = 0; falta > 0; k++, falta--) base[ordem[k % ordem.length][1]]++;
+  return base.map((c) => c / 100);
+}
+
+function textoWhatsApp(rota) {
+  const linhas = [`*Rota ${fmtDataIso(rota.data)}* — ${rota.paradas.length} parada${rota.paradas.length > 1 ? "s" : ""} — ${fmtKm(rota.metros)}`, ""];
+  rota.paradas.forEach((p) => linhas.push(`${p.rotulo}. ${p.cliente} (pedido ${p.pedido})`, `   ${p.endereco}`));
+  linhas.push("", "Volta para a base.", "", ...linksGoogleMaps(rota).map((l, i, a) => (a.length > 1 ? `Mapa parte ${i + 1}: ${l}` : `Mapa: ${l}`)));
+  return linhas.join("\n");
+}
+
+function RotaResultado({ rota, valorKm, onFechar, fechada, fechando }) {
+  const custo = Math.round((rota.metros / 1000) * valorKm * 100) / 100;
+  const rateio = ratearCusto(custo, rota.paradas);
+  const links = linksGoogleMaps(rota);
+  const copiar = async () => {
+    try { await navigator.clipboard.writeText(textoWhatsApp(rota)); window.alert("Texto copiado. Cole no WhatsApp do motorista."); }
+    catch (e) { window.prompt("Copie o texto:", textoWhatsApp(rota)); }
+  };
+  return (
+    <div className="vivo-card vivo-rota-print" style={{ padding: 18, marginBottom: 20 }}>
+      <div style={{ display: "flex", gap: 12, alignItems: "baseline", flexWrap: "wrap", marginBottom: 12 }}>
+        <h2 className="vivo-rota-titulo">Rota de entrega — {fmtDataIso(rota.data)}</h2>
+        <span style={{ flex: 1 }} />
+        <span className="vivo-no-print" style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+          <button className="vivo-btn vivo-btn-ghost" onClick={() => window.print()}>Imprimir</button>
+          {links.map((l, i) => <a key={l} className="vivo-btn vivo-btn-ghost" href={l} target="_blank" rel="noreferrer">Abrir no Google Maps{links.length > 1 ? ` (${i + 1}/${links.length})` : ""}</a>)}
+          <button className="vivo-btn vivo-btn-ghost" onClick={copiar}>Copiar para WhatsApp</button>
+          {onFechar && !fechada && <button className="vivo-btn vivo-btn-primary" onClick={onFechar} disabled={fechando}>{fechando ? "Fechando…" : "Fechar rota"}</button>}
+          {fechada && <span className="vivo-badge vivo-badge-ok" style={{ alignSelf: "center" }}>Rota fechada</span>}
+        </span>
+      </div>
+
+      <div className="vivo-rota-resumo">
+        <div><span>Distância total</span><strong>{fmtKm(rota.metros)}</strong></div>
+        <div><span>Valor por km</span><strong>{fmtCurrency(valorKm)}</strong></div>
+        <div><span>Custo da rota</span><strong>{fmtCurrency(custo)}</strong></div>
+        <div><span>Paradas</span><strong>{rota.paradas.length}</strong></div>
+        <div><span>Tempo estimado</span><strong>{fmtDuracao(rota.segundos)}</strong><em>sem trânsito, sem paradas</em></div>
+      </div>
+
+      {rota.mapa && <img className="vivo-rota-mapa" src={`data:image/png;base64,${rota.mapa}`} alt="Mapa da rota" />}
+
+      <table className="vivo-table vivo-table-compact" style={{ marginTop: 12 }}>
+        <thead><tr><th>#</th><th className="mono">Pedido</th><th>Cliente</th><th>Endereço</th><th className="num">Trecho</th><th className="num">Dist. da base</th><th className="num">Custo da entrega</th></tr></thead>
+        <tbody>
+          <tr><td><strong>B</strong></td><td colSpan={3}>Saída da base — {rota.base.texto}</td><td className="num">—</td><td></td><td></td></tr>
+          {rota.paradas.map((p, i) => (
+            <tr key={p.pedido}>
+              <td><strong>{p.rotulo}</strong></td>
+              <td className="mono">{p.pedido}</td>
+              <td>{p.cliente}</td>
+              <td>{p.endereco}{p.avisos && p.avisos.length > 0 && <div className="vivo-no-print" style={{ color: "#7a4a10", fontSize: 11 }}>⚠️ {p.avisos.join("; ")}: confira no mapa</div>}</td>
+              <td className="num">{fmtKm(p.metros)}</td>
+              <td className="num">{p.distBase != null ? fmtKm(p.distBase) : "—"}</td>
+              <td className="num">{fmtCurrency(p.custo != null ? p.custo : rateio[i])}</td>
+            </tr>
+          ))}
+          <tr><td><strong>B</strong></td><td colSpan={3}>Volta para a base</td><td className="num">{fmtKm(rota.volta.metros)}</td><td></td><td></td></tr>
+          <tr><td colSpan={4} style={{ textAlign: "right" }}><strong>Total</strong></td><td className="num"><strong>{fmtKm(rota.metros)}</strong></td><td></td><td className="num"><strong>{fmtCurrency(custo)}</strong></td></tr>
+        </tbody>
+      </table>
+      <div className="vivo-mc-note" style={{ marginTop: 8 }}>
+        Ordem calculada para a menor distância saindo da base e voltando. Distâncias de carro calculadas pelo Google Maps (sem trânsito).
+        Custo = {fmtKm(rota.metros)} × {fmtCurrency(valorKm)} = {fmtCurrency(custo)}. Custo de cada entrega = custo da rota dividido na proporção da distância de carro da base até o cliente (média de ida e volta).
+      </div>
+    </div>
+  );
+}
+
+function RotasTab() {
+  const [mercos, setMercos] = useState(null);
+  const [st, setSt] = useState(null);
+  const [lendo, setLendo] = useState(null);
+  const [erro, setErro] = useState(null);
+  const [sel, setSel] = useState(() => new Set());
+  const [soGrandeSP, setSoGrandeSP] = useState(true);
+  const [verOcultos, setVerOcultos] = useState(false);
+  const [montando, setMontando] = useState(false);
+  const [rota, setRota] = useState(null);       // rota calculada (ou salva, para reimprimir)
+  const [rotaFechada, setRotaFechada] = useState(false);
+  const [fechando, setFechando] = useState(false);
+  const [mesRelatorio, setMesRelatorio] = useState(() => monthKeyOf(Date.now()));
+  const [baseTxt, setBaseTxt] = useState("");
+  const [valorTxt, setValorTxt] = useState("");
+  const rodando = React.useRef(false);
+
+  const atualizar = useCallback(async (forcar) => {
+    if (rodando.current) return;
+    rodando.current = true;
+    setErro(null);
+    try {
+      const s = { ...rotasVazio(), ...((await storageGet(K_ROTAS, null)) || {}) };
+      setSt(s); setBaseTxt(s.config.base); setValorTxt(String(s.config.valorKm).replace(".", ","));
+      await mercosAtualizar(forcar, setLendo, setMercos);
+    } catch (e) { setErro(String(e.message || e)); }
+    finally { setLendo(null); rodando.current = false; }
+  }, []);
+  useEffect(() => { atualizar(false); }, [atualizar]);
+
+  const valorKm = st ? Number(st.config.valorKm) || 0 : ROTAS_VALOR_KM_PADRAO;
+  const emRota = useMemo(() => {
+    const m = {};
+    for (const r of (st && st.rotas) || []) for (const p of r.paradas) m[p.pedido] = r.data;
+    return m;
+  }, [st]);
+  const limite = dayKey(Date.now() - MERCOS_JANELA_DIAS * 86400000);
+  const todos = mercos ? Object.values(mercos.pedidos).filter((p) => p.data >= limite && !/CANCEL/i.test(p.status || "")) : [];
+  const oculto = (p) => !!(st && st.tipos[p.pedido]) || !!emRota[p.pedido];
+  const lista = todos
+    .filter((p) => (verOcultos ? oculto(p) : !oculto(p)))
+    .filter((p) => !soGrandeSP || grandeSP(p))
+    .sort((a, b) => (b.data || "").localeCompare(a.data || "") || b.pedido - a.pedido);
+  const ocultos = todos.filter(oculto).length;
+
+  const salvarConfig = async () => {
+    const v = Number(String(valorTxt).replace(",", "."));
+    if (!baseTxt.trim() || !(v >= 0)) { window.alert("Confira o endereço da base e o valor por km."); return; }
+    try { setSt(await rotasMudar((s) => ({ ...s, config: { base: baseTxt.trim(), valorKm: v } }))); }
+    catch (e) { window.alert("Não foi possível salvar: " + e.message); }
+  };
+
+  const mudarTipo = async (p, tipo) => {
+    try {
+      setSt(await rotasMudar((s) => { const tipos = { ...s.tipos }; if (tipo) tipos[p.pedido] = tipo; else delete tipos[p.pedido]; return { ...s, tipos }; }));
+      if (tipo) setSel((x) => { const n = new Set(x); n.delete(p.pedido); return n; });
+    } catch (e) { window.alert("Não foi possível salvar: " + e.message); }
+  };
+
+  const alternar = (n) => setSel((x) => { const s = new Set(x); if (s.has(n)) s.delete(n); else s.add(n); return s; });
+
+  const montar = async () => {
+    if (!sel.size) return;
+    if (sel.size > ROTAS_MAX_PARADAS) { window.alert(`No máximo ${ROTAS_MAX_PARADAS} paradas por rota.`); return; }
+    setMontando(true); setErro(null); setRota(null); setRotaFechada(false);
+    try {
+      const r = await rotasCall("montar", { base: st.config.base, pedidos: [...sel] });
+      setRota({ ...r, data: dayKey(Date.now()) });
+    } catch (e) { setErro(e.message); }
+    finally { setMontando(false); }
+  };
+
+  // Fechar a rota: congela km, valor do km e o custo de cada entrega; os pedidos dela ficam bloqueados
+  const fechar = async () => {
+    if (!rota) return;
+    const custo = Math.round((rota.metros / 1000) * valorKm * 100) / 100;
+    if (!window.confirm(`Fechar a rota de ${fmtDataIso(rota.data)}?\n\n${rota.paradas.length} paradas · ${fmtKm(rota.metros)} · ${fmtCurrency(custo)}\n\nOs pedidos dela não poderão entrar em outra rota.`)) return;
+    setFechando(true);
+    try {
+      const rateio = ratearCusto(custo, rota.paradas);
+      const info = mercos ? mercos.pedidos : {};
+      const registro = {
+        id: Date.now(), data: rota.data, fechadaEm: Date.now(), valorKm, custo,
+        base: { texto: rota.base.texto, lat: rota.base.lat, lng: rota.base.lng },
+        paradas: rota.paradas.map((p, i) => ({
+          pedido: p.pedido, cliente: p.cliente, nota: p.nota, endereco: p.endereco, bairro: p.bairro, cidade: p.cidade,
+          lat: p.lat, lng: p.lng, rotulo: p.rotulo, metros: p.metros, distBase: p.distBase, custo: rateio[i],
+          valorPedido: p.total != null ? p.total : (info[p.pedido] && info[p.pedido].total) || null,
+        })),
+        volta: rota.volta, metros: rota.metros, segundos: rota.segundos, polyline: rota.polyline,
+      };
+      setSt(await rotasMudar((s) => {
+        // trava: nenhum pedido pode estar em duas rotas fechadas
+        const jaEmRota = new Set(s.rotas.flatMap((x) => x.paradas.map((p) => p.pedido)));
+        const repetidos = registro.paradas.filter((p) => jaEmRota.has(p.pedido)).map((p) => p.pedido);
+        if (repetidos.length) throw new Error(`pedido(s) já em outra rota fechada: ${repetidos.join(", ")}`);
+        return { ...s, rotas: [registro, ...s.rotas] };
+      }));
+      setRota({ ...rota, ...registro, mapa: rota.mapa });
+      setRotaFechada(true); setSel(new Set());
+    } catch (e) { window.alert("Não foi possível fechar a rota: " + e.message); }
+    finally { setFechando(false); }
+  };
+
+  const abrirSalva = async (r) => {
+    setErro(null); setRotaFechada(true);
+    setRota({ ...r, mapa: null });
+    window.scrollTo({ top: 0, behavior: "smooth" });
+    try { const j = await rotasCall("mapa", { base: r.base, paradas: r.paradas, polyline: r.polyline }); setRota((x) => (x && x.id === r.id ? { ...x, mapa: j.mapa } : x)); }
+    catch (e) { setErro("Não foi possível carregar o mapa: " + e.message); }
+  };
+
+  const reabrir = async (r) => {
+    if (!window.confirm(`Reabrir a rota de ${fmtDataIso(r.data)} (${r.paradas.length} paradas, ${fmtKm(r.metros)}, ${fmtCurrency(r.custo != null ? r.custo : (r.metros / 1000) * r.valorKm)})?\n\nEla sai das rotas fechadas e do relatório de custo, e os pedidos voltam para a lista.`)) return;
+    try { setSt(await rotasMudar((s) => ({ ...s, rotas: s.rotas.filter((x) => x.id !== r.id) }))); if (rota && rota.id === r.id) setRota(null); }
+    catch (e) { window.alert("Não foi possível reabrir: " + e.message); }
+  };
+
+  // Relatório: custo de cada entrega das rotas fechadas no mês escolhido
+  const meses = useMemo(() => {
+    const s = new Set([monthKeyOf(Date.now())]);
+    for (const r of (st && st.rotas) || []) s.add(r.data.slice(0, 7));
+    return [...s].sort().reverse();
+  }, [st]);
+  const entregasMes = useMemo(() => ((st && st.rotas) || [])
+    .filter((r) => r.data.slice(0, 7) === mesRelatorio)
+    .flatMap((r) => r.paradas.map((p) => ({ ...p, data: r.data, rotaId: r.id })))
+    .sort((x, y) => y.data.localeCompare(x.data) || x.rotulo.localeCompare(y.rotulo)), [st, mesRelatorio]);
+  const somaCusto = entregasMes.reduce((x, p) => x + (p.custo || 0), 0);
+  const somaValor = entregasMes.reduce((x, p) => x + (p.valorPedido || 0), 0);
+  const rotasMes = ((st && st.rotas) || []).filter((r) => r.data.slice(0, 7) === mesRelatorio);
+  const kmMes = rotasMes.reduce((x, r) => x + r.metros, 0);
+  const pct = (c, v) => (v > 0 ? `${((c / v) * 100).toLocaleString("pt-BR", { maximumFractionDigits: 1 })}%` : "—");
+
+  return (
+    <div className="vivo-page">
+      <header className="vivo-page-head vivo-no-print">
+        <h1>Rotas</h1>
+        <p>Selecione os pedidos do Mercos de entrega própria e o Vívora monta a rota com menos km, saindo da base e voltando. Ao fechar a rota, os pedidos ficam bloqueados e o custo é dividido entre as entregas pela distância de cada cliente até a base.</p>
+      </header>
+
+      {erro && <div className="vivo-mc-note vivo-mc-error vivo-no-print" style={{ marginBottom: 12 }}>{erro}</div>}
+
+      {rota && <RotaResultado rota={rota} valorKm={rota.valorKm != null ? rota.valorKm : valorKm} onFechar={rota.id ? null : fechar} fechada={rotaFechada} fechando={fechando} />}
+      {rota && rota.problemas && rota.problemas.length > 0 && (
+        <div className="vivo-card vivo-no-print" style={{ padding: 14, marginBottom: 20 }}>
+          <div className="vivo-capital-chart-label" style={{ marginBottom: 6 }}>Pedidos que ficaram fora da rota</div>
+          {rota.problemas.map((p) => <div key={p.pedido} className="vivo-mc-note vivo-mc-error">⛔ {p.pedido}{p.cliente ? ` (${p.cliente})` : ""}: {p.erro}</div>)}
+        </div>
+      )}
+
+      <div className="vivo-card vivo-no-print" style={{ padding: 18, marginBottom: 20 }}>
+        <div style={{ display: "flex", gap: 12, alignItems: "baseline", flexWrap: "wrap", marginBottom: 10 }}>
+          <div className="vivo-capital-chart-label">{verOcultos ? "Pedidos fora da rota (transportadora, retirada, entregues ou já em rota)" : "Pedidos do Mercos para entregar"}</div>
+          <label className="vivo-checkbox"><input type="checkbox" checked={soGrandeSP} onChange={(e) => setSoGrandeSP(e.target.checked)} /> Só capital e Grande SP</label>
+          <span style={{ flex: 1 }} />
+          {lendo ? <span className="vivo-mc-note" style={{ margin: 0 }}>{lendo}</span> : (
+            <span className="vivo-mc-note" style={{ margin: 0 }}>
+              <a href="#" onClick={(e) => { e.preventDefault(); atualizar(true); }}>atualizar agora</a>
+              {(ocultos > 0 || verOcultos) && <> · <a href="#" onClick={(e) => { e.preventDefault(); setVerOcultos(!verOcultos); }}>{verOcultos ? "voltar à lista" : `fora da rota (${ocultos})`}</a></>}
+            </span>
+          )}
+        </div>
+        {!mercos && !erro && <div className="vivo-mc-note">Carregando pedidos do Mercos…</div>}
+        {mercos && lista.length === 0 && <div className="vivo-mc-note">Nenhum pedido{soGrandeSP ? " da capital e Grande SP" : ""} nesta lista.</div>}
+        {mercos && lista.length > 0 && (
+          <table className="vivo-table vivo-table-compact">
+            <thead><tr><th></th><th className="num">Data</th><th className="mono">Pedido</th><th>Cliente</th><th>Bairro</th><th>Cidade</th><th className="num">Valor</th><th>Entrega</th></tr></thead>
+            <tbody>
+              {lista.map((p) => (
+                <tr key={p.pedido} onClick={(e) => { if (!verOcultos && e.target.tagName !== "SELECT" && e.target.tagName !== "OPTION") alternar(p.pedido); }} style={{ cursor: verOcultos ? "default" : "pointer" }}>
+                  <td>{!verOcultos && <input type="checkbox" checked={sel.has(p.pedido)} onChange={() => alternar(p.pedido)} onClick={(e) => e.stopPropagation()} />}</td>
+                  <td className="num">{fmtDataIso(p.data)}</td>
+                  <td className="mono">{p.pedido}</td>
+                  <td>{p.cliente}</td>
+                  <td>{p.bairro || "—"}</td>
+                  <td>{p.cidade ? `${p.cidade}${p.uf ? "/" + p.uf : ""}` : "—"}</td>
+                  <td className="num">{fmtCurrency(p.total)}</td>
+                  <td>
+                    {emRota[p.pedido] ? <span className="vivo-badge vivo-badge-flat">em rota de {fmtDataIso(emRota[p.pedido])}</span> : (
+                      <select className="vivo-select" style={{ padding: "2px 6px", fontSize: 12 }} value={(st && st.tipos[p.pedido]) || ""} onChange={(e) => mudarTipo(p, e.target.value)}>
+                        {TIPOS_ENTREGA.map((t) => <option key={t.value} value={t.value}>{t.label}</option>)}
+                      </select>
+                    )}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        )}
+        {!verOcultos && (
+          <div style={{ marginTop: 14, display: "flex", gap: 12, alignItems: "center", flexWrap: "wrap" }}>
+            <button className="vivo-btn vivo-btn-primary" onClick={montar} disabled={!sel.size || montando || !st}>
+              {montando ? "Calculando a melhor rota…" : `Montar rota${sel.size ? ` (${sel.size} parada${sel.size > 1 ? "s" : ""})` : ""}`}
+            </button>
+            {sel.size > 0 && !montando && <a href="#" className="vivo-mc-note" style={{ margin: 0 }} onClick={(e) => { e.preventDefault(); setSel(new Set()); }}>limpar seleção</a>}
+          </div>
+        )}
+      </div>
+
+      <div className="vivo-card vivo-no-print" style={{ padding: 18, marginBottom: 20 }}>
+        <div className="vivo-capital-chart-label" style={{ marginBottom: 10 }}>Base e valor do km</div>
+        <div style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
+          <div className="vivo-search" style={{ flex: 1, minWidth: 320 }}><input value={baseTxt} onChange={(e) => setBaseTxt(e.target.value)} placeholder="Endereço da base" /></div>
+          <label className="vivo-period-select">R$ por km:
+            <div className="vivo-search" style={{ minWidth: 0, width: 90 }}><input value={valorTxt} onChange={(e) => setValorTxt(e.target.value)} inputMode="decimal" /></div>
+          </label>
+          <button className="vivo-btn vivo-btn-ghost" onClick={salvarConfig} disabled={!st || (baseTxt === st.config.base && Number(String(valorTxt).replace(",", ".")) === st.config.valorKm)}>Salvar</button>
+        </div>
+      </div>
+
+      {st && st.rotas.length > 0 && (
+        <div className="vivo-no-print">
+          <div className="vivo-capital-chart-label" style={{ margin: "0 0 8px" }}>Rotas fechadas</div>
+          <div className="vivo-table-wrap vivo-card">
+            <table className="vivo-table vivo-table-compact">
+              <thead><tr><th className="num">Data</th><th className="num">Paradas</th><th className="num">Distância</th><th className="num">Custo</th><th>Clientes</th><th></th></tr></thead>
+              <tbody>
+                {st.rotas.map((r) => (
+                  <tr key={r.id}>
+                    <td className="num">{fmtDataIso(r.data)}</td>
+                    <td className="num">{r.paradas.length}</td>
+                    <td className="num">{fmtKm(r.metros)}</td>
+                    <td className="num">{fmtCurrency(r.custo != null ? r.custo : (r.metros / 1000) * r.valorKm)}</td>
+                    <td style={{ maxWidth: 420, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{r.paradas.map((p) => p.cliente).join(", ")}</td>
+                    <td style={{ whiteSpace: "nowrap" }}>
+                      <button className="vivo-btn vivo-btn-ghost" style={{ padding: "2px 8px", fontSize: 11 }} onClick={() => abrirSalva(r)}>Ver / imprimir</button>
+                      <button className="vivo-btn vivo-btn-ghost" style={{ padding: "2px 8px", fontSize: 11, marginLeft: 4 }} onClick={() => reabrir(r)}>Reabrir</button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {st && st.rotas.length > 0 && (
+        <div className="vivo-no-print" style={{ marginTop: 20 }}>
+          <div style={{ display: "flex", gap: 12, alignItems: "center", flexWrap: "wrap", marginBottom: 8 }}>
+            <div className="vivo-capital-chart-label">Custo por entrega</div>
+            <select className="vivo-select" value={mesRelatorio} onChange={(e) => setMesRelatorio(e.target.value)}>
+              {meses.map((k) => <option key={k} value={k}>{mcMonthLabel(k, true)}</option>)}
+            </select>
+          </div>
+          <div className="vivo-supplier-kpis" style={{ marginBottom: 12 }}>
+            <div className="vivo-kpi-card"><span className="vivo-kpi-label">Entregas</span><span className="vivo-kpi-value">{entregasMes.length}</span><span className="vivo-kpi-sub">{rotasMes.length} rota{rotasMes.length === 1 ? "" : "s"} · {fmtKm(kmMes)}</span></div>
+            <div className="vivo-kpi-card"><span className="vivo-kpi-label">Custo total de entrega</span><span className="vivo-kpi-value">{fmtCurrency(somaCusto)}</span></div>
+            <div className="vivo-kpi-card"><span className="vivo-kpi-label">Custo médio por entrega</span><span className="vivo-kpi-value">{fmtCurrency(entregasMes.length ? somaCusto / entregasMes.length : 0)}</span></div>
+            <div className="vivo-kpi-card"><span className="vivo-kpi-label">Frete / valor dos pedidos</span><span className="vivo-kpi-value">{pct(somaCusto, somaValor)}</span><span className="vivo-kpi-sub">{fmtCurrency(somaValor)} em pedidos</span></div>
+          </div>
+          {entregasMes.length === 0 ? <div className="vivo-mc-note">Nenhuma rota fechada em {mcMonthLabel(mesRelatorio, true)}.</div> : (
+            <div className="vivo-table-wrap vivo-card">
+              <table className="vivo-table vivo-table-compact">
+                <thead><tr><th className="num">Data</th><th className="mono">Pedido</th><th>Cliente</th><th>Bairro / cidade</th><th className="num">Dist. da base</th><th className="num">Custo da entrega</th><th className="num">Valor do pedido</th><th className="num">Frete %</th></tr></thead>
+                <tbody>
+                  {entregasMes.map((p) => (
+                    <tr key={p.rotaId + "-" + p.pedido}>
+                      <td className="num">{fmtDataIso(p.data)}</td>
+                      <td className="mono">{p.pedido}</td>
+                      <td>{p.cliente}</td>
+                      <td>{[p.bairro, p.cidade].filter(Boolean).join(" / ") || "—"}</td>
+                      <td className="num">{p.distBase != null ? fmtKm(p.distBase) : "—"}</td>
+                      <td className="num">{fmtCurrency(p.custo || 0)}</td>
+                      <td className="num">{p.valorPedido != null ? fmtCurrency(p.valorPedido) : "—"}</td>
+                      <td className="num">{pct(p.custo || 0, p.valorPedido || 0)}</td>
+                    </tr>
+                  ))}
+                  <tr><td colSpan={5} style={{ textAlign: "right" }}><strong>Total</strong></td><td className="num"><strong>{fmtCurrency(somaCusto)}</strong></td><td className="num"><strong>{fmtCurrency(somaValor)}</strong></td><td className="num"><strong>{pct(somaCusto, somaValor)}</strong></td></tr>
+                </tbody>
+              </table>
+            </div>
+          )}
         </div>
       )}
     </div>
@@ -6790,6 +7220,20 @@ const VIVO_CSS = `
 .vivo-mc-note { font-size: 11px; color: var(--ink-soft); margin-top: 8px; }
 .vivo-mc-note a { color: var(--olive-dark); }
 .vivo-mc-error { color: var(--rust); }
+.vivo-rota-titulo { font-size: 18px; margin: 0; color: var(--ink); }
+.vivo-rota-resumo { display: flex; flex-wrap: wrap; gap: 10px 28px; margin-bottom: 12px; }
+.vivo-rota-resumo > div { display: flex; flex-direction: column; gap: 2px; }
+.vivo-rota-resumo span { font-size: 11px; color: var(--ink-soft); text-transform: uppercase; letter-spacing: .04em; }
+.vivo-rota-resumo strong { font-size: 18px; color: var(--ink); font-weight: 600; }
+.vivo-rota-resumo em { font-size: 11px; color: var(--ink-soft); font-style: normal; }
+.vivo-rota-mapa { width: 100%; max-width: 900px; border-radius: 8px; border: 1px solid var(--line); display: block; }
+@media print {
+  body * { visibility: hidden !important; }
+  .vivo-rota-print, .vivo-rota-print * { visibility: visible !important; }
+  .vivo-rota-print { position: absolute; left: 0; top: 0; width: 100%; border: none !important; box-shadow: none !important; }
+  .vivo-rota-print .vivo-no-print { display: none !important; }
+  .vivo-rota-mapa { max-width: 100%; }
+}
 .vivo-boleto-dados { display: flex; flex-wrap: wrap; gap: 10px 28px; }
 .vivo-boleto-dados > div { display: flex; flex-direction: column; gap: 2px; min-width: 120px; }
 .vivo-boleto-dados span { font-size: 11px; color: var(--ink-soft); text-transform: uppercase; letter-spacing: .04em; }

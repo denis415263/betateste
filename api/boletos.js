@@ -19,7 +19,7 @@
 
 const { allowOrigin, sendJson } = require("./_google");
 const { requireUser, SUPABASE_URL, SUPABASE_ANON_KEY } = require("./_auth");
-const { aton, textoLimpo, dataIso, totalNota, ehMercos, resumoMercos } = require("./_aton");
+const { aton, textoLimpo, dataIso, totalNota, ehMercos, resumoMercos, destinatarioNota } = require("./_aton");
 const inter = require("./_inter");
 
 // Condições a prazo (dias de cada parcela). Cartão e Pix não geram boleto.
@@ -137,20 +137,6 @@ async function buscarPedido(numero) {
   return p;
 }
 
-
-// Comprador da nota (<dest> do XML). É a fonte preferida para o pagador: o boleto cobra essa
-// nota, e às vezes o endereço vem vazio no pedido do Aton mas está completo na nota.
-function destinatarioNota(xml) {
-  const dest = /<dest>([\s\S]*?)<\/dest>/.exec(String(xml || ""));
-  if (!dest) return null;
-  const tag = (t, onde = dest[1]) => { const m = new RegExp("<" + t + ">([^<]*)</" + t + ">").exec(onde); return m ? m[1].trim() : ""; };
-  const end = (/<enderDest>([\s\S]*?)<\/enderDest>/.exec(dest[1]) || [])[1] || "";
-  return {
-    nome: tag("xNome"), doc: digitos(tag("CNPJ") || tag("CPF")), email: tag("email"),
-    endereco: tag("xLgr", end), numero: tag("nro", end), complemento: tag("xCpl", end), bairro: tag("xBairro", end),
-    cidade: tag("xMun", end), uf: tag("UF", end), cep: digitos(tag("CEP", end)), telefone: digitos(tag("fone", end)),
-  };
-}
 
 function resumoPedido(p) {
   const nf = p.nota_fiscal || {};
@@ -441,4 +427,4 @@ async function handler(req, res) {
 
 module.exports = handler;
 module.exports.config = { maxDuration: 60 };
-module.exports._interno = { calcularParcelas, parcelasDoPedido, duplicatasNota, CONDICAO_NOTA, resumoPedido, bloqueios, totalNota, buscarPedido, CONDICOES }; // usado em testes
+module.exports._interno = { calcularParcelas, digitos, parcelasDoPedido, duplicatasNota, CONDICAO_NOTA, resumoPedido, bloqueios, totalNota, buscarPedido, CONDICOES }; // usado em testes

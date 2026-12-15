@@ -56,6 +56,22 @@ function totalNota(xml) {
   return m ? Number(m[1]) : null;
 }
 
+const digitos = (v) => String(v || "").replace(/\D/g, "");
+
+// Comprador da nota (<dest> do XML). É a fonte preferida para o pagador: o boleto cobra essa
+// nota, e às vezes o endereço vem vazio no pedido do Aton mas está completo na nota.
+function destinatarioNota(xml) {
+  const dest = /<dest>([\s\S]*?)<\/dest>/.exec(String(xml || ""));
+  if (!dest) return null;
+  const tag = (t, onde = dest[1]) => { const m = new RegExp("<" + t + ">([^<]*)</" + t + ">").exec(onde); return m ? m[1].trim() : ""; };
+  const end = (/<enderDest>([\s\S]*?)<\/enderDest>/.exec(dest[1]) || [])[1] || "";
+  return {
+    nome: tag("xNome"), doc: digitos(tag("CNPJ") || tag("CPF")), email: tag("email"),
+    endereco: tag("xLgr", end), numero: tag("nro", end), complemento: tag("xCpl", end), bairro: tag("xBairro", end),
+    cidade: tag("xMun", end), uf: tag("UF", end), cep: digitos(tag("CEP", end)), telefone: digitos(tag("fone", end)),
+  };
+}
+
 const ehMercos = (p) => /MERCOS/i.test((p && p.origem_nome) || "");
 
 // Resumo de um pedido do Mercos para a lista de boletos pendentes (sem o XML)
@@ -64,6 +80,7 @@ function resumoMercos(p) {
   const emissao = dataIso(nf.emissao || nf.data_emissao);
   const d = p.destinatario || {};
   const vnf = totalNota(nf.xml);
+  const end = destinatarioNota(nf.xml);
   return {
     pedido: Number(p.pedido),
     data: dataIso(p.data_pedido),
@@ -73,7 +90,13 @@ function resumoMercos(p) {
     emissao,
     total: vnf != null ? vnf : Number(p.total_pedido) || 0,
     status: textoLimpo(p.status),
+    bairro: textoLimpo((end && end.bairro) || d.bairro),
+    cidade: textoLimpo((end && end.cidade) || d.cidade),
+    uf: textoLimpo((end && end.uf) || d.uf),
+    cep: digitos((end && end.cep) || d.cep),
+    transportadora: textoLimpo((p.transportadora && p.transportadora.nome) || ""),
+    frete: textoLimpo((p.transportadora && p.transportadora.tipo_frete) || ""),
   };
 }
 
-module.exports = { aton, textoLimpo, espera, dataIso, totalNota, ehMercos, resumoMercos };
+module.exports = { aton, textoLimpo, espera, dataIso, totalNota, ehMercos, resumoMercos, destinatarioNota, digitos };
