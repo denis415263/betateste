@@ -138,10 +138,32 @@ async function buscarPedido(numero) {
 }
 
 
+// Comprador da nota (<dest> do XML). É a fonte preferida para o pagador: o boleto cobra essa
+// nota, e às vezes o endereço vem vazio no pedido do Aton mas está completo na nota.
+function destinatarioNota(xml) {
+  const dest = /<dest>([\s\S]*?)<\/dest>/.exec(String(xml || ""));
+  if (!dest) return null;
+  const tag = (t, onde = dest[1]) => { const m = new RegExp("<" + t + ">([^<]*)</" + t + ">").exec(onde); return m ? m[1].trim() : ""; };
+  const end = (/<enderDest>([\s\S]*?)<\/enderDest>/.exec(dest[1]) || [])[1] || "";
+  return {
+    nome: tag("xNome"), doc: digitos(tag("CNPJ") || tag("CPF")), email: tag("email"),
+    endereco: tag("xLgr", end), numero: tag("nro", end), complemento: tag("xCpl", end), bairro: tag("xBairro", end),
+    cidade: tag("xMun", end), uf: tag("UF", end), cep: digitos(tag("CEP", end)), telefone: digitos(tag("fone", end)),
+  };
+}
+
 function resumoPedido(p) {
-  const d = p.destinatario || {};
   const nf = p.nota_fiscal || {};
-  const doc = digitos(d.cpf_cnpj || d.cnpj || d.cpf);
+  const a = p.destinatario || {};
+  const x = destinatarioNota(nf.xml);
+  // endereço da nota quando ela tiver; senão, o do pedido no Aton
+  const usaNota = !!(x && x.endereco && x.cep);
+  const d = usaNota ? x : {
+    nome: a.nome || a.razao_social, doc: a.cpf_cnpj || a.cnpj || a.cpf, email: a.email,
+    endereco: a.endereco || a.logradouro, numero: a.numero, complemento: a.complemento, bairro: a.bairro,
+    cidade: a.cidade || a.municipio, uf: a.uf || a.estado, cep: a.cep, telefone: a.telefone || a.fone || a.celular,
+  };
+  const doc = digitos((x && x.doc) || d.doc);
   const totalNf = totalNota(nf.xml);
   const totalPedido = Number(p.total_pedido) || 0;
   return {
@@ -162,18 +184,19 @@ function resumoPedido(p) {
       emissao: dataIso(nf.emissao || nf.data_emissao),
     } : null,
     pagador: {
-      nome: textoLimpo(d.nome || d.razao_social),
+      nome: textoLimpo((x && x.nome) || d.nome),
       doc,
       tipoPessoa: doc.length === 14 ? "JURIDICA" : "FISICA",
-      endereco: textoLimpo(d.endereco || d.logradouro),
+      endereco: textoLimpo(d.endereco),
       numero: textoLimpo(d.numero),
       complemento: textoLimpo(d.complemento),
       bairro: textoLimpo(d.bairro),
-      cidade: textoLimpo(d.cidade || d.municipio),
-      uf: textoLimpo(d.uf || d.estado).toUpperCase().slice(0, 2),
+      cidade: textoLimpo(d.cidade),
+      uf: textoLimpo(d.uf).toUpperCase().slice(0, 2),
       cep: digitos(d.cep),
-      email: textoLimpo(d.email).split(/[;,\s]/)[0] || "",
-      telefone: digitos(d.telefone || d.fone || d.celular),
+      email: textoLimpo((x && x.email) || a.email).split(/[;,\s]/)[0] || "",
+      telefone: digitos(d.telefone || a.telefone),
+      fonte: usaNota ? "nota" : "pedido",
     },
     itens: (p.itens || []).length,
   };

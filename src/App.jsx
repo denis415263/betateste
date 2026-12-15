@@ -3124,7 +3124,7 @@ async function mercosMesclarAgora(novos, diasLidos, mudar) {
 }
 
 // Lê do Aton os pedidos de alguns dias (todas as páginas) e devolve só os do Mercos.
-// Até 3 chamadas ao mesmo tempo: a 1ª página de cada dia diz quantas páginas faltam.
+// Uma página por chamada, até 3 ao mesmo tempo: a 1ª página de cada dia diz quantas faltam.
 const MERCOS_PARALELO = 3;
 async function mercosLerDias(dias, onProgress) {
   const achados = [];
@@ -3138,12 +3138,12 @@ async function mercosLerDias(dias, onProgress) {
       while (fila.length && emAndamento < MERCOS_PARALELO) {
         const t = fila.shift();
         emAndamento++;
-        atonCall("pedidos", { dia: t.d.br, pagina: t.pagina, paginas: 4 })
+        atonCall("pedidos", { dia: t.d.br, pagina: t.pagina, paginas: 1 })
           .then((r) => {
             achados.push(...(r.mercos || []));
             if (t.pagina === 1) {
               const paginas = Math.ceil((r.total || 0) / 50);
-              for (let p = 5; p <= paginas; p += 4) { fila.push({ d: t.d, pagina: p }); previstas++; }
+              for (let p = 2; p <= paginas; p++) { fila.push({ d: t.d, pagina: p }); previstas++; }
             }
             feitas++;
             onProgress(feitas / previstas);
@@ -3189,8 +3189,16 @@ function PendentesMercos({ onGerar, atualizarSinal }) {
       const hoje = new Date();
       const dia = (n) => { const d = new Date(hoje.getFullYear(), hoje.getMonth(), hoje.getDate() - n); return { key: dayKey(d), br: atonDiaBr(d) }; };
       const primeira = Object.keys(base.lidoEm).length === 0;
-      const dias = (primeira ? Array.from({ length: MERCOS_PRIMEIRA_DIAS + 1 }, (_, i) => dia(i)) : [dia(1), dia(0)])
-        .filter((d) => forcar || primeira || !base.lidoEm[d.key] || Date.now() - base.lidoEm[d.key] > MERCOS_RELEITURA_MS);
+      const inicioHoje = new Date(hoje.getFullYear(), hoje.getMonth(), hoje.getDate()).getTime();
+      const ontem = dia(1), hojeD = dia(0);
+      const dias = primeira
+        ? Array.from({ length: MERCOS_PRIMEIRA_DIAS + 1 }, (_, i) => dia(i))
+        : [
+            // ontem: só se ainda não foi lido depois da meia-noite (aí já está completo)
+            ...(!base.lidoEm[ontem.key] || base.lidoEm[ontem.key] < inicioHoje ? [ontem] : []),
+            // hoje: ao clicar em "atualizar agora" ou se a última leitura tem mais de 10 min
+            ...(forcar || !base.lidoEm[hojeD.key] || Date.now() - base.lidoEm[hojeD.key] > MERCOS_RELEITURA_MS ? [hojeD] : []),
+          ];
       if (dias.length) {
         const rotulo = dias.length === 1 ? (dias[0].key === dayKey(hoje) ? "hoje" : "ontem") : dias.length === 2 ? "ontem e hoje" : `últimos ${dias.length} dias`;
         setLendo(`Lendo pedidos do Aton (${rotulo})… 0%`);
