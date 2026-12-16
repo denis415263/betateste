@@ -14,6 +14,7 @@
 const { allowOrigin, sendJson } = require("./_google");
 const { requireUser } = require("./_auth");
 const { _interno: boletos } = require("./boletos");
+const { enderecoCurto } = require("./_aton");
 
 const MAX_PARADAS = 24; // matriz de até 25 x 25 pontos (limite do Google para uma chamada)
 const PRECISOS = new Set(["ROOFTOP", "RANGE_INTERPOLATED"]);
@@ -380,7 +381,7 @@ async function enderecos(req, body) {
   const lista = await emLotes(nums, 5, async (n) => {
     try {
       const pg = boletos.resumoPedido(await boletos.buscarPedido(n)).pagador;
-      return { pedido: n, bairro: pg.bairro, cidade: pg.cidade, uf: pg.uf, cep: pg.cep };
+      return { pedido: n, endereco: enderecoCurto(pg), bairro: pg.bairro, cidade: pg.cidade, uf: pg.uf, cep: pg.cep };
     } catch (e) { return null; }
   });
   return { enderecos: lista.filter(Boolean) };

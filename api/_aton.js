@@ -75,6 +75,14 @@ function destinatarioNota(xml) {
 const ehMercos = (p) => /MERCOS/i.test((p && p.origem_nome) || "");
 
 // Resumo de um pedido do Mercos para a lista de boletos pendentes (sem o XML)
+// "Rua X, 123 - Sala 4" (rua, número e complemento) para listas
+function enderecoCurto(a) {
+  const rua = textoLimpo(a && a.endereco);
+  if (!rua) return "";
+  const num = textoLimpo(a.numero), cpl = textoLimpo(a.complemento);
+  return rua + (num ? ", " + num : "") + (cpl ? " - " + cpl : "");
+}
+
 function resumoMercos(p) {
   const nf = p.nota_fiscal || {};
   const emissao = dataIso(nf.emissao || nf.data_emissao);
@@ -90,6 +98,7 @@ function resumoMercos(p) {
     emissao,
     total: vnf != null ? vnf : Number(p.total_pedido) || 0,
     status: textoLimpo(p.status),
+    endereco: enderecoCurto(end && end.endereco ? end : { endereco: d.logradouro || d.endereco, numero: d.numero, complemento: d.complemento }),
     bairro: textoLimpo((end && end.bairro) || d.bairro),
     cidade: textoLimpo((end && end.cidade) || d.cidade),
     uf: textoLimpo((end && end.uf) || d.uf),
@@ -99,4 +108,4 @@ function resumoMercos(p) {
   };
 }
 
-module.exports = { aton, textoLimpo, espera, dataIso, totalNota, ehMercos, resumoMercos, destinatarioNota, digitos };
+module.exports = { enderecoCurto, aton, textoLimpo, espera, dataIso, totalNota, ehMercos, resumoMercos, destinatarioNota, digitos };

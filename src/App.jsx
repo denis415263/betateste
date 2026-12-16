@@ -3696,6 +3696,20 @@ function RotaResultado({ rota, valorKm, onFechar, fechada, fechando, frete }) {
   );
 }
 
+// Endereço da lista: mostra ~15 caracteres e abre o resto com um clique (sem marcar a linha)
+function EnderecoCurto({ texto }) {
+  const [aberto, setAberto] = useState(false);
+  if (!texto) return <span>—</span>;
+  if (texto.length <= 17) return <span>{texto}</span>;
+  return (
+    <span title={texto} style={{ whiteSpace: aberto ? "normal" : "nowrap", cursor: "pointer", display: "inline-block", maxWidth: aberto ? 260 : "none" }}
+      onClick={(e) => { e.stopPropagation(); setAberto((x) => !x); }}>
+      {aberto ? texto : texto.slice(0, 15).trimEnd()}
+      <span style={{ color: "#8a6a2a", marginLeft: 2 }}>{aberto ? " ▴" : "…"}</span>
+    </span>
+  );
+}
+
 // Campo de valor do frete: grava ao sair do campo (aceita "12,50")
 function ValorFrete({ valor, onSalvar }) {
   const [txt, setTxt] = useState(valor != null ? String(valor).replace(".", ",") : "");
@@ -3740,11 +3754,11 @@ function RotasTab() {
       const s = { ...rotasVazio(), ...((await storageGet(K_ROTAS, null)) || {}) };
       setSt(s); setBaseTxt(s.config.base); setValorTxt(String(s.config.valorKm).replace(".", ","));
       let base = await mercosAtualizar(forcar, setLendo, setMercos);
-      // pedidos lidos antes de a lista guardar bairro/cidade: completa pelo Aton (20 por vez)
+      // pedidos lidos antes de a lista guardar o endereço: completa pelo Aton (20 por vez)
       const limiteJanela = dayKey(Date.now() - MERCOS_JANELA_DIAS * 86400000);
-      const faltam = Object.values(base.pedidos).filter((p) => p.data >= limiteJanela && p.cidade === undefined && !/CANCEL/i.test(p.status || "")).map((p) => p.pedido);
+      const faltam = Object.values(base.pedidos).filter((p) => p.data >= limiteJanela && p.endereco === undefined && !/CANCEL/i.test(p.status || "")).map((p) => p.pedido);
       for (let i = 0; i < faltam.length && i < 100; i += 20) {
-        setLendo(`Completando bairro e cidade… ${Math.min(faltam.length, i + 20)}/${Math.min(faltam.length, 100)}`);
+        setLendo(`Completando endereços… ${Math.min(faltam.length, i + 20)}/${Math.min(faltam.length, 100)}`);
         const j = await rotasCall("enderecos", { pedidos: faltam.slice(i, i + 20) });
         if (j.enderecos.length) { base = await mercosMesclar(j.enderecos); setMercos(base); }
       }
@@ -3932,7 +3946,7 @@ function RotasTab() {
         {mercos && lista.length === 0 && <div className="vivo-mc-note">Nenhum pedido{soGrandeSP ? " da capital e Grande SP" : ""} nesta lista.</div>}
         {mercos && lista.length > 0 && (
           <table className="vivo-table vivo-table-compact">
-            <thead><tr><th></th><th className="num">Data</th><th className="mono">Pedido</th><th>Cliente</th><th>Bairro</th><th>Cidade</th><th className="num">Valor</th><th>Entrega</th><th>Frete</th></tr></thead>
+            <thead><tr><th></th><th className="num">Data</th><th className="mono">Pedido</th><th>Cliente</th><th>Endereço</th><th>Bairro</th><th>Cidade</th><th className="num">Valor</th><th>Entrega</th><th>Frete</th></tr></thead>
             <tbody>
               {lista.map((p) => (
                 <tr key={p.pedido} onClick={(e) => { if (!verOcultos && e.target.tagName !== "SELECT" && e.target.tagName !== "OPTION") alternar(p.pedido); }} style={{ cursor: verOcultos ? "default" : "pointer" }}>
@@ -3940,6 +3954,7 @@ function RotasTab() {
                   <td className="num">{fmtDataIso(p.data)}</td>
                   <td className="mono">{p.pedido}</td>
                   <td style={{ whiteSpace: "normal", minWidth: 140 }}>{p.cliente}</td>
+                  <td><EnderecoCurto texto={p.endereco} /></td>
                   <td style={{ whiteSpace: "normal" }}>{p.bairro || "—"}</td>
                   <td style={{ whiteSpace: "normal" }}>{p.cidade ? `${p.cidade}${p.uf ? "/" + p.uf : ""}` : "—"}</td>
                   <td className="num">{fmtCurrency(p.total)}</td>
