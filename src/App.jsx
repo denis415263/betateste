@@ -5,7 +5,7 @@ import * as XLSX from "xlsx";
 import {
   Upload, Package, ShoppingCart, Search,
   ChevronDown, ChevronRight, AlertTriangle, CheckCircle2,
-  Settings, FileSpreadsheet, History, Trash2, Box, TrendingUp, TrendingDown, Minus, BarChart3, ExternalLink, Landmark, Truck
+  Settings, FileSpreadsheet, History, Trash2, Box, TrendingUp, TrendingDown, Minus, BarChart3, ExternalLink, Truck
 } from "lucide-react";
 
 const K_PRODUCTS = "vivo:products";
@@ -997,8 +997,8 @@ export default function App() {
           <MonitoredTab products={viewProducts} persistProducts={persistViewProducts} />
         )}
         {mainTab === "indicadores" && subTab === "reembolso-lv" && <ReembolsoLvTab />}
-        {mainTab === "financeiro" && subTab === "boletos" && <BoletosTab />}
-        {mainTab === "logistica" && subTab === "rotas" && <RotasTab />}
+        {mainTab === "distribuicao" && subTab === "boletos" && <BoletosTab />}
+        {mainTab === "distribuicao" && subTab === "rotas" && <RotasTab />}
       </main>
     </div>
   );
@@ -1057,19 +1057,13 @@ const NAV_STRUCTURE = [
     ],
   },
   {
-    id: "financeiro",
-    label: "Financeiro",
-    icon: Landmark,
-    subItems: [
-      { id: "boletos", label: "Boletos" },
-    ],
-  },
-  {
-    id: "logistica",
-    label: "Logística",
+    // Distribuição: subitens agrupados por área ("section" vira um título no menu)
+    id: "distribuicao",
+    label: "Distribuição",
     icon: Truck,
     subItems: [
-      { id: "rotas", label: "Rotas" },
+      { id: "boletos", label: "Boletos", section: "Financeiro" },
+      { id: "rotas", label: "Rotas", section: "Logística" },
     ],
   },
 ];
@@ -1106,11 +1100,14 @@ function TopNav({ mainTab, subTab, goTo, monitoredCount, userEmail, onLogout }) 
             </button>
             {mainTab === m.id && (
               <div className="vivo-sidebar-sub">
-                {m.subItems.map((s) => {
+                {m.subItems.map((s, i) => {
                   // Subitens aninhados (ex.: carteiras) só aparecem com o item pai aberto
                   if (s.parent && subTab !== s.parent && !subTab.startsWith(s.parent + "-")) return null;
                   const count = countFor(s.id);
+                  const titulo = s.section && (i === 0 || m.subItems[i - 1].section !== s.section) ? s.section : null;
                   return (
+                    <React.Fragment key={s.id}>
+                    {titulo && <div className="vivo-sidebar-section">{titulo}</div>}
                     <button
                       key={s.id}
                       className={"vivo-sidebar-sub-btn" + (s.parent ? " is-nested" : "") + (subTab === s.id ? " is-active" : "")}
@@ -1121,6 +1118,7 @@ function TopNav({ mainTab, subTab, goTo, monitoredCount, userEmail, onLogout }) 
                         <span className="vivo-sub-tab-count">{count}</span>
                       )}
                     </button>
+                    </React.Fragment>
                   );
                 })}
               </div>
@@ -3606,15 +3604,31 @@ function ratearCusto(total, paradas) {
   return base.map((c) => c / 100);
 }
 
+// Custo da rota = km × R$/km + pedágios (rotas antigas não têm pedágio calculado)
+function custoDaRota(rota, valorKm) { return Math.round(((rota.metros / 1000) * valorKm + (rota.pedagio || 0)) * 100) / 100; }
+// Texto curto do pedágio de um trecho (só para rotas calculadas com pedágio)
+function textoPedagio(rota, t) { return rota.pedagio == null || !t ? null : t.pedagio > 0 ? `com pedágio ${fmtCurrency(t.pedagio)}` : "sem pedágio"; }
+
 function textoWhatsApp(rota) {
   const linhas = [`*Rota ${fmtDataIso(rota.data)}* — ${rota.paradas.length} parada${rota.paradas.length > 1 ? "s" : ""} — ${fmtKm(rota.metros)}`, ""];
-  rota.paradas.forEach((p) => linhas.push(`${p.rotulo}. ${p.cliente} (pedido ${p.pedido})`, `   ${p.endereco}`));
-  linhas.push("", "Volta para a base.", "", ...linksGoogleMaps(rota).map((l, i, a) => (a.length > 1 ? `Mapa parte ${i + 1}: ${l}` : `Mapa: ${l}`)));
+  rota.paradas.forEach((p) => {
+    const tp = textoPedagio(rota, p);
+    linhas.push(`${p.rotulo}. ${p.cliente} (pedido ${p.pedido})`, `   ${p.endereco}`, ...(tp ? [`   Caminho até aqui: ${tp}`] : []));
+  });
+  const tv = textoPedagio(rota, rota.volta);
+  linhas.push("", `Volta para a base${tv ? ` (${tv})` : ""}.`);
+  if (rota.pedagio != null) {
+    const todos = [...rota.paradas, rota.volta];
+    linhas.push(todos.every((t) => !(t.pedagio > 0)) ? "No Google Maps, ative *Evitar pedágios*." : "Nos trechos *sem pedágio*, ative *Evitar pedágios* no Google Maps.");
+  }
+  linhas.push("", ...linksGoogleMaps(rota).map((l, i, a) => (a.length > 1 ? `Mapa parte ${i + 1}: ${l}` : `Mapa: ${l}`)));
   return linhas.join("\n");
 }
 
 function RotaResultado({ rota, valorKm, onFechar, fechada, fechando, frete }) {
-  const custo = Math.round((rota.metros / 1000) * valorKm * 100) / 100;
+  const custo = custoDaRota(rota, valorKm);
+  const temPedagio = rota.pedagio != null;
+  const custoKm = Math.round((rota.metros / 1000) * valorKm * 100) / 100;
   // rota fechada guarda o FOB de cada parada; rota nova usa o que está marcado na lista
   const ehFob = (p) => (p.paga ? p.paga === "fob" : !!(frete && frete[p.pedido] && frete[p.pedido].paga === "fob"));
   const rateio = ratearCusto(custo, rota.paradas.map((p) => ({ ...p, fob: ehFob(p) })));
@@ -3641,6 +3655,8 @@ function RotaResultado({ rota, valorKm, onFechar, fechada, fechando, frete }) {
       <div className="vivo-rota-resumo">
         <div><span>Distância total</span><strong>{fmtKm(rota.metros)}</strong></div>
         <div><span>Valor por km</span><strong>{fmtCurrency(valorKm)}</strong></div>
+        {temPedagio && <div><span>Motorista (km)</span><strong>{fmtCurrency(custoKm)}</strong></div>}
+        {temPedagio && <div><span>Pedágios</span><strong>{fmtCurrency(rota.pedagio)}</strong></div>}
         <div><span>Custo da rota</span><strong>{fmtCurrency(custo)}</strong></div>
         <div><span>Paradas</span><strong>{rota.paradas.length}</strong></div>
         <div><span>Tempo estimado</span><strong>{fmtDuracao(rota.segundos)}</strong><em>sem trânsito, sem paradas</em></div>
@@ -3659,19 +3675,22 @@ function RotaResultado({ rota, valorKm, onFechar, fechada, fechando, frete }) {
               <td className="mono">{p.pedido}</td>
               <td style={{ whiteSpace: "normal", minWidth: 140 }}>{p.cliente}</td>
               <td style={{ whiteSpace: "normal", minWidth: 220 }}>{p.endereco}{p.avisos && p.avisos.length > 0 && <div className="vivo-no-print" style={{ color: "#7a4a10", fontSize: 11 }}>⚠️ {p.avisos.join("; ")}: confira no mapa</div>}</td>
-              <td className="num">{fmtKm(p.metros)}</td>
+              <td className="num">{fmtKm(p.metros)}{textoPedagio(rota, p) && <div style={{ fontSize: 11, color: p.pedagio > 0 ? "#7a4a10" : "#8a8272" }}>{textoPedagio(rota, p)}</div>}</td>
               <td className="num">{p.distBase != null ? fmtKm(p.distBase) : "—"}</td>
               <td className="num">{ehFob(p) ? <span className="vivo-badge vivo-badge-muted">FOB · cliente paga</span> : fmtCurrency(p.custo != null ? p.custo : rateio[i])}</td>
             </tr>
           ))}
-          <tr><td><strong>B</strong></td><td colSpan={3}>Volta para a base</td><td className="num">{fmtKm(rota.volta.metros)}</td><td></td><td></td></tr>
-          <tr><td colSpan={4} style={{ textAlign: "right" }}><strong>Total</strong></td><td className="num"><strong>{fmtKm(rota.metros)}</strong></td><td></td><td className="num"><strong>{fmtCurrency(custo)}</strong></td></tr>
+          <tr><td><strong>B</strong></td><td colSpan={3}>Volta para a base</td><td className="num">{fmtKm(rota.volta.metros)}{textoPedagio(rota, rota.volta) && <div style={{ fontSize: 11, color: rota.volta.pedagio > 0 ? "#7a4a10" : "#8a8272" }}>{textoPedagio(rota, rota.volta)}</div>}</td><td></td><td></td></tr>
+          <tr><td colSpan={4} style={{ textAlign: "right" }}><strong>Total</strong></td><td className="num"><strong>{fmtKm(rota.metros)}</strong>{temPedagio && rota.pedagio > 0 && <div style={{ fontSize: 11 }}>+ {fmtCurrency(rota.pedagio)} pedágio</div>}</td><td></td><td className="num"><strong>{fmtCurrency(custo)}</strong></td></tr>
         </tbody>
       </table>
       </div>
       <div className="vivo-mc-note" style={{ marginTop: 8 }}>
-        Ordem calculada para a menor distância saindo da base e voltando. Distâncias de carro calculadas pelo Google Maps (sem trânsito).
-        Custo = {fmtKm(rota.metros)} × {fmtCurrency(valorKm)} = {fmtCurrency(custo)}. Custo de cada entrega = custo da rota dividido na proporção da distância de carro da base até o cliente (média de ida e volta){nFob > 0 ? `, só entre as paradas CIF (${nFob} parada${nFob > 1 ? "s" : ""} FOB fora do rateio)` : ""}.
+        {temPedagio
+          ? <>Ordem das paradas e caminho de cada trecho escolhidos pelo menor gasto (km × valor do km + pedágio), comparando o caminho com e sem pedágio. Distâncias e pedágios (carro de passeio) estimados pelo Google Maps, sem trânsito.
+            {" "}Custo = {fmtKm(rota.metros)} × {fmtCurrency(valorKm)} = {fmtCurrency(custoKm)}{rota.pedagio > 0 ? ` + ${fmtCurrency(rota.pedagio)} de pedágio = ${fmtCurrency(custo)}` : ""}.</>
+          : <>Ordem calculada para a menor distância saindo da base e voltando. Distâncias de carro calculadas pelo Google Maps (sem trânsito).
+            {" "}Custo = {fmtKm(rota.metros)} × {fmtCurrency(valorKm)} = {fmtCurrency(custo)}.</>} Custo de cada entrega = custo da rota dividido na proporção da distância de carro da base até o cliente (média de ida e volta){nFob > 0 ? `, só entre as paradas CIF (${nFob} parada${nFob > 1 ? "s" : ""} FOB fora do rateio)` : ""}.
       </div>
     </div>
   );
@@ -3785,7 +3804,7 @@ function RotasTab() {
     if (sel.size > ROTAS_MAX_PARADAS) { window.alert(`No máximo ${ROTAS_MAX_PARADAS} paradas por rota.`); return; }
     setMontando(true); setErro(null); setRota(null); setRotaFechada(false);
     try {
-      const r = await rotasCall("montar", { base: st.config.base, pedidos: [...sel] });
+      const r = await rotasCall("montar", { base: st.config.base, valorKm, pedidos: [...sel] });
       setRota({ ...r, data: dayKey(Date.now()) });
     } catch (e) { setErro(e.message); }
     finally { setMontando(false); }
@@ -3794,7 +3813,7 @@ function RotasTab() {
   // Fechar a rota: congela km, valor do km e o custo de cada entrega; os pedidos dela ficam bloqueados
   const fechar = async () => {
     if (!rota) return;
-    const custo = Math.round((rota.metros / 1000) * valorKm * 100) / 100;
+    const custo = custoDaRota(rota, valorKm);
     if (!window.confirm(`Fechar a rota de ${fmtDataIso(rota.data)}?\n\n${rota.paradas.length} paradas · ${fmtKm(rota.metros)} · ${fmtCurrency(custo)}\n\nOs pedidos dela não poderão entrar em outra rota.`)) return;
     setFechando(true);
     try {
@@ -3805,10 +3824,10 @@ function RotasTab() {
         base: { texto: rota.base.texto, lat: rota.base.lat, lng: rota.base.lng },
         paradas: rota.paradas.map((p, i) => ({
           pedido: p.pedido, cliente: p.cliente, nota: p.nota, endereco: p.endereco, bairro: p.bairro, cidade: p.cidade,
-          lat: p.lat, lng: p.lng, rotulo: p.rotulo, metros: p.metros, distBase: p.distBase, custo: rateio[i], paga: fretePg(p.pedido),
+          lat: p.lat, lng: p.lng, rotulo: p.rotulo, metros: p.metros, pedagio: p.pedagio, distBase: p.distBase, custo: rateio[i], paga: fretePg(p.pedido),
           valorPedido: p.total != null ? p.total : (info[p.pedido] && info[p.pedido].total) || null,
         })),
-        volta: rota.volta, metros: rota.metros, segundos: rota.segundos, polyline: rota.polyline,
+        volta: rota.volta, metros: rota.metros, segundos: rota.segundos, pedagio: rota.pedagio, polyline: rota.polyline,
       };
       setSt(await rotasMudar((s) => {
         // trava: nenhum pedido pode estar em duas rotas fechadas
@@ -3884,7 +3903,7 @@ function RotasTab() {
     <div className="vivo-page">
       <header className="vivo-page-head vivo-no-print">
         <h1>Rotas</h1>
-        <p>Selecione os pedidos do Mercos de entrega própria e o Vívora monta a rota com menos km, saindo da base e voltando. Ao fechar a rota, os pedidos ficam bloqueados e o custo é dividido entre as entregas pela distância de cada cliente até a base.</p>
+        <p>Selecione os pedidos do Mercos de entrega própria e o Vívora monta a rota de menor gasto (km do motorista + pedágio), saindo da base e voltando. Ao fechar a rota, os pedidos ficam bloqueados e o custo é dividido entre as entregas pela distância de cada cliente até a base.</p>
       </header>
 
       {erro && <div className="vivo-mc-note vivo-mc-error vivo-no-print" style={{ marginBottom: 12 }}>{erro}</div>}
@@ -7108,6 +7127,7 @@ const VIVO_CSS = `
   font-size: 12.5px; font-family: inherit; cursor: pointer;
   transition: background 0.12s, color 0.12s; border-left: 2px solid transparent;
 }
+.vivo-sidebar-section { padding: 8px 16px 2px 36px; font-size: 10.5px; letter-spacing: 0.06em; text-transform: uppercase; color: #6b6456; }
 .vivo-sidebar-sub-btn:hover { color: #e9e3d6; background: #2a2720; }
 .vivo-sidebar-sub-btn.is-nested { padding-left: 50px; font-size: 12px; }
 .vivo-sidebar-sub-btn.is-active { color: #fff; border-left-color: var(--amber); background: #2a2720; }

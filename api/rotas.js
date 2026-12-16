@@ -78,20 +78,75 @@ async function matriz(pontos) {
   return d;
 }
 
-async function trajeto(base, ordenados) {
+const segs = (x) => Number(String(x || "0").replace("s", "")) || 0;
+
+// Um trecho de carro A → B pelo MENOR GASTO: km × R$/km + pedágio.
+// O Google devolve primeiro a rota mais rápida; pedimos as alternativas com o preço do pedágio e,
+// se alguma tiver pedágio, também as alternativas evitando pedágio — e fica a mais barata.
+const reais = (m) => (m ? Number(m.units || 0) + Number(m.nanos || 0) / 1e9 : 0);
+function precoPedagio(r) {
+  const p = r.travelAdvisory && r.travelAdvisory.tollInfo && r.travelAdvisory.tollInfo.estimatedPrice;
+  return Array.isArray(p) ? Math.round(p.filter((x) => !x.currencyCode || x.currencyCode === "BRL").reduce((a, x) => a + reais(x), 0) * 100) / 100 : 0;
+}
+async function alternativas(a, b, evitarPedagio) {
   const j = await google(
     "https://routes.googleapis.com/directions/v2:computeRoutes",
-    "routes.distanceMeters,routes.duration,routes.polyline.encodedPolyline,routes.legs.distanceMeters,routes.legs.duration",
-    { origin: wp(base), destination: wp(base), intermediates: ordenados.map(wp), travelMode: "DRIVE", routingPreference: "TRAFFIC_UNAWARE" }
+    "routes.distanceMeters,routes.duration,routes.polyline.encodedPolyline" + (evitarPedagio ? "" : ",routes.travelAdvisory.tollInfo"),
+    {
+      origin: wp(a), destination: wp(b), travelMode: "DRIVE", routingPreference: "TRAFFIC_UNAWARE", computeAlternativeRoutes: true,
+      ...(evitarPedagio ? { routeModifiers: { avoidTolls: true } } : { extraComputations: ["TOLLS"] }),
+    }
   );
-  const r = j.routes && j.routes[0];
-  if (!r) throw new Error("O Google não encontrou um trajeto para essas paradas.");
-  const seg = (s) => Number(String(s || "0").replace("s", "")) || 0;
+  return (j.routes || []).filter((r) => r.distanceMeters != null && r.polyline)
+    .map((r) => ({ metros: r.distanceMeters, segundos: segs(r.duration), polyline: r.polyline.encodedPolyline, pedagio: evitarPedagio ? 0 : precoPedagio(r) }));
+}
+const gasto = (t, valorKm) => (t.metros / 1000) * valorKm + t.pedagio;
+async function trechoCurto(a, b, valorKm) {
+  let rs = await alternativas(a, b, false);
+  if (rs.some((r) => r.pedagio > 0)) rs = rs.concat(await alternativas(a, b, true));
+  if (!rs.length) return null;
+  return rs.reduce((m, x) => {
+    const gx = gasto(x, valorKm), gm = gasto(m, valorKm);
+    return gx < gm - 0.005 || (Math.abs(gx - gm) <= 0.005 && x.metros < m.metros) ? x : m;
+  });
+}
+
+// Até este número de paradas, a ordem é calculada com o trecho mais curto de cada par (n·(n+1) consultas);
+// acima disso usa a matriz do Google (rota mais rápida) só para escolher a ordem.
+const PARES_ATE = 6;
+
+async function matrizCurta(pontos, valorKm) {
+  const n = pontos.length, cache = {};
+  const d = Array.from({ length: n }, () => new Array(n).fill(Infinity)); // gasto em centavos
+  const m = Array.from({ length: n }, () => new Array(n).fill(Infinity)); // metros
+  const pares = [];
+  for (let i = 0; i < n; i++) for (let k = 0; k < n; k++) if (i !== k) pares.push([i, k]);
+  await emLotes(pares, 8, async ([i, k]) => {
+    const t = await trechoCurto(pontos[i], pontos[k], valorKm);
+    if (t) { d[i][k] = Math.round(gasto(t, valorKm) * 100); m[i][k] = t.metros; cache[i + ">" + k] = t; }
+  });
+  for (let i = 0; i < n; i++) d[i][i] = m[i][i] = 0;
+  return { d, m, cache };
+}
+
+// Trajeto completo (base → paradas → base) montado trecho a trecho, cada um o mais curto
+async function trajeto(pontos, idx, cache, valorKm) {
+  const seq = [0, ...idx, 0];
+  const trechos = await emLotes(seq.slice(0, -1), 5, async (i, k) => {
+    const j = seq[k + 1];
+    const t = cache[i + ">" + j] || (cache[i + ">" + j] = await trechoCurto(pontos[i], pontos[j], valorKm));
+    if (!t) throw new Error("O Google não encontrou um trajeto para essas paradas.");
+    return t;
+  });
+  const pts = [];
+  trechos.forEach((t, k) => { const p = decodificar(t.polyline); pts.push(...(k ? p.slice(1) : p)); });
   return {
-    metros: r.distanceMeters,
-    segundos: seg(r.duration),
-    polyline: r.polyline.encodedPolyline,
-    trechos: r.legs.map((l) => ({ metros: l.distanceMeters || 0, segundos: seg(l.duration) })),
+    metros: trechos.reduce((a, t) => a + t.metros, 0),
+    segundos: trechos.reduce((a, t) => a + t.segundos, 0),
+    pedagio: Math.round(trechos.reduce((a, t) => a + t.pedagio, 0) * 100) / 100,
+    gasto: trechos.reduce((a, t) => a + gasto(t, valorKm), 0),
+    polyline: codificar(pts),
+    trechos: trechos.map((t) => ({ metros: t.metros, segundos: t.segundos, pedagio: t.pedagio })),
   };
 }
 
@@ -250,6 +305,8 @@ async function montar(req, body) {
   if (!nums.length) throw new Error("Selecione ao menos um pedido.");
   if (nums.length > MAX_PARADAS) throw new Error(`No máximo ${MAX_PARADAS} paradas por rota.`);
   const baseTexto = String(body.base || "").trim();
+  const vk = Number(body.valorKm);
+  const valorKm = Number.isFinite(vk) && vk >= 0 && vk <= 100 ? vk : 2;
   if (!baseTexto) throw new Error("Informe o endereço da base.");
 
   const [base, pedidos] = await Promise.all([
@@ -278,20 +335,32 @@ async function montar(req, body) {
   if (!paradas.length) return { base: { texto: baseTexto, lat: base.lat, lng: base.lng }, paradas: [], problemas };
 
   const pontos = [base, ...paradas];
-  const d = await matriz(pontos);
+  // até PARES_ATE paradas: ordem pelo menor gasto real de cada par (km + pedágio);
+  // acima disso: ordem pela matriz de km do Google (sem pedágio) e trechos finais pelo menor gasto
+  let d, m, cache = {};
+  if (paradas.length <= PARES_ATE) ({ d, m, cache } = await matrizCurta(pontos, valorKm));
+  else d = m = await matriz(pontos);
   const semCaminho = paradas.filter((_, i) => d[0][i + 1] === Infinity || d[i + 1][0] === Infinity);
   if (semCaminho.length) throw new Error(`Sem caminho de carro até: ${semCaminho.map((p) => p.pedido).join(", ")}.`);
   // distância de carro base ↔ cliente (média de ida e volta), usada para ratear o custo da rota
-  paradas.forEach((p, i) => { p.distBase = Math.round((d[0][i + 1] + d[i + 1][0]) / 2); });
-  const ordem = melhorOrdem(d).map((i) => paradas[i - 1]);
-  const t = await trajeto(base, ordem);
+  paradas.forEach((p, i) => { p.distBase = Math.round((m[0][i + 1] + m[i + 1][0]) / 2); });
+  // As distâncias reais de cada trecho podem diferir da matriz: confere também o sentido inverso
+  const idx = melhorOrdem(d);
+  let t = await trajeto(pontos, idx, cache, valorKm), melhor = idx;
+  if (idx.length > 1) {
+    const inv = [...idx].reverse(), ti = await trajeto(pontos, inv, cache, valorKm);
+    if (ti.gasto < t.gasto - 0.005) { t = ti; melhor = inv; }
+  }
+  const ordem = melhor.map((i) => paradas[i - 1]);
   const mapa = await imagemMapa(base, ordem, t.polyline);
   return {
     base: { texto: baseTexto, lat: base.lat, lng: base.lng, formatado: base.formatado },
-    paradas: ordem.map((p, i) => ({ ...p, rotulo: rotulo(i), metros: t.trechos[i].metros, segundos: t.trechos[i].segundos })),
+    paradas: ordem.map((p, i) => ({ ...p, rotulo: rotulo(i), metros: t.trechos[i].metros, segundos: t.trechos[i].segundos, pedagio: t.trechos[i].pedagio })),
     volta: t.trechos[t.trechos.length - 1],
     metros: t.metros,
     segundos: t.segundos,
+    pedagio: t.pedagio,
+    valorKm,
     polyline: t.polyline,
     mapa,
     problemas,
